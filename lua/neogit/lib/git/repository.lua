@@ -4,6 +4,9 @@ local Path = require("neogit.lib.path")
 local git = require("neogit.lib.git")
 local ItemFilter = require("neogit.lib.item_filter")
 local util = require("neogit.lib.util")
+local fs_fast = require("neogit.lib.git.fs_fast")
+local config = require("neogit.config")
+local neogit_state = require("neogit.lib.state")
 
 local modules = {
   "status",
@@ -185,8 +188,9 @@ local instances = {}
 local lastDir = vim.uv.cwd()
 
 ---@param dir? string
+---@param opts? { skip_refresh?: boolean }
 ---@return NeogitRepo
-function Repo.instance(dir)
+function Repo.instance(dir, opts)
   if dir and dir ~= lastDir then
     lastDir = dir
   end
@@ -196,7 +200,9 @@ function Repo.instance(dir)
   if not instances[cwd] then
     logger.debug("[REPO]: Registered Repository for: " .. cwd)
     instances[cwd] = Repo.new(cwd)
-    instances[cwd]:dispatch_refresh()
+    if not (opts and opts.skip_refresh) then
+      instances[cwd]:dispatch_refresh()
+    end
   end
 
   return instances[cwd]
@@ -208,14 +214,18 @@ end
 function Repo.new(dir)
   logger.debug("[REPO]: Initializing Repository")
 
+  local discovered = fs_fast.discover(dir, config.get_git_executable())
+
   local instance = {
     lib = {},
+    _modules_loaded = false,
     state = empty_state(),
-    worktree_root = git.cli.worktree_root(dir),
-    worktree_git_dir = git.cli.worktree_git_dir(dir),
-    git_dir = git.cli.git_dir(dir),
+    worktree_root = discovered.worktree_root,
+    worktree_git_dir = discovered.worktree_git_dir,
+    git_dir = discovered.git_dir,
     refresh_callbacks = {},
     _refresh_task = nil,
+    _meta_cache = nil,
     tmp_state = util.weak_table("v"),
   }
 
@@ -225,15 +235,25 @@ function Repo.new(dir)
 
   setmetatable(instance, Repo)
 
-  for _, m in ipairs(modules) do
-    require("neogit.lib.git." .. m).register(instance.lib)
-  end
-
   return instance
+end
+
+function Repo:_ensure_modules()
+  if self._modules_loaded then
+    return
+  end
+  self._modules_loaded = true
+  for _, m in ipairs(modules) do
+    require("neogit.lib.git." .. m).register(self.lib)
+  end
 end
 
 function Repo:reset()
   self.state = empty_state()
+  self.state.worktree_root = self.worktree_root
+  self.state.worktree_git_dir = self.worktree_git_dir
+  self.state.git_dir = self.git_dir
+  self._meta_cache = nil
 end
 
 ---@return NeogitPath
@@ -246,14 +266,366 @@ function Repo:git_path(...)
   return Path:new(self.git_dir):joinpath(...)
 end
 
-function Repo:tasks(filter, state)
+---@param raw string
+---@return { branch: table, entries: table[] }
+local function parse_porcelain_v2_z(raw)
+  local branch = { detached = false }
+  local entries = {}
+  if not raw or raw == "" then
+    return { branch = branch, entries = entries }
+  end
+
+  local len = #raw
+  local pos = 1
+  while pos <= len do
+    local nul = raw:find("\0", pos, true)
+    local token
+    if nul then
+      token = raw:sub(pos, nul - 1)
+      pos = nul + 1
+    else
+      token = raw:sub(pos)
+      pos = len + 1
+    end
+
+    if token ~= "" then
+      local prefix = token:sub(1, 2)
+      if prefix == "# " then
+        local key, value = token:match("^# branch%.([^%s]+) (.*)$")
+        if key then
+          branch[key] = value
+          if key == "ab" then
+            local ahead, behind = value:match("^%+(%d+) %-(%d+)$")
+            if ahead then
+              branch.ahead = tonumber(ahead)
+              branch.behind = tonumber(behind)
+            end
+          end
+        end
+      elseif prefix == "2 " then
+        -- Rename/copy record: orig_path is the NEXT NUL-separated token
+        local orig_nul = raw:find("\0", pos, true)
+        local orig_name
+        if orig_nul then
+          orig_name = raw:sub(pos, orig_nul - 1)
+          pos = orig_nul + 1
+        else
+          orig_name = raw:sub(pos)
+          pos = len + 1
+        end
+        entries[#entries + 1] = { raw = token, orig_name = orig_name }
+      else
+        entries[#entries + 1] = { raw = token }
+      end
+    end
+  end
+
+  branch.detached = (branch.head == "(detached)")
+  return { branch = branch, entries = entries }
+end
+
+---@param fn fun(): any
+---@param cancel_hooks function[]
+---@return fun(): any
+local function make_shared_async(fn, cancel_hooks)
+  local started = false
+  local finished = false
+  local ok_val = false
+  local result_val = nil
+  local waiters = {}
+  local sub_task = nil
+
+  return function()
+    if finished then
+      if ok_val then
+        return result_val
+      end
+      error(result_val)
+    end
+
+    if not started then
+      started = true
+      sub_task = a.run(fn)
+      cancel_hooks[#cancel_hooks + 1] = function()
+        if sub_task then
+          sub_task:cancel()
+        end
+      end
+      sub_task:on_complete(function(cancelled, ok, res)
+        finished = true
+        ok_val = ok and not cancelled
+        result_val = res
+        local list = waiters
+        waiters = {}
+        for _, cb in ipairs(list) do
+          cb(ok_val, result_val)
+        end
+      end)
+    end
+
+    local ok, val = a.wrap(function(cb)
+      if finished then
+        cb(ok_val, result_val)
+      else
+        waiters[#waiters + 1] = cb
+      end
+    end, 1)()
+
+    if ok then
+      return val
+    end
+    error(val)
+  end
+end
+
+function Repo:_create_refresh_ctx()
+  local prev = self._meta_cache
+  local is_reftable = fs_fast.is_reftable(self.git_dir)
+  local refs_fp = fs_fast.refs_fingerprint(self.git_dir, self.worktree_git_dir, self.worktree_root)
+  local stash_fp = fs_fast.stash_fingerprint(self.git_dir)
+  local config_fp = fs_fast.config_fingerprint(self.git_dir)
+  local cancel_hooks = {}
+
+  local ctx = {
+    prev_cache = prev,
+    refs_fp = refs_fp,
+    stash_fp = stash_fp,
+    config_fp = config_fp,
+    refs_unchanged = (refs_fp ~= nil and prev ~= nil and prev.refs_fp == refs_fp),
+    stash_unchanged = (not is_reftable and prev ~= nil and prev.stash_fp == stash_fp),
+    _cancel_hooks = cancel_hooks,
+  }
+
+  function ctx.cancel()
+    for _, hook in ipairs(cancel_hooks) do
+      pcall(hook)
+    end
+  end
+
+  ctx.get_status_snapshot = make_shared_async(function()
+    local res = git.cli.status.null_separated.porcelain(2).branch.call {
+      hidden = true,
+      remove_ansi = false,
+      trim = false,
+    }
+    local snap
+    if res.stdout_raw ~= nil then
+      snap = parse_porcelain_v2_z(res.stdout_raw)
+    else
+      -- Fallback if stdout_raw unavailable (e.g. mocked/jobstart path)
+      local joined = table.concat(res.stdout or {}, "\0")
+      snap = parse_porcelain_v2_z(joined)
+    end
+    ctx._status_branch = snap.branch
+    return snap
+  end, cancel_hooks)
+
+  ctx.get_local_config = make_shared_async(function()
+    if prev and prev.config_fp == config_fp and prev.local_config then
+      ctx._local_config = prev.local_config
+      return prev.local_config
+    end
+
+    local parsed = fs_fast.read_local_config(self.git_dir)
+    if parsed then
+      ctx._local_config = parsed
+      return parsed
+    end
+
+    -- Fallback when .git/config contains [include]/[includeIf]
+    local res = git.cli.config.list.null._local.includes.call {
+      hidden = true,
+      ignore_error = true,
+      remove_ansi = false,
+      trim = false,
+    }
+    local raw = res.stdout_raw or table.concat(res.stdout or {}, "\0")
+    local remotes = {}
+    local seen_remote = {}
+    local branch_push_remote = {}
+    local branch_remote = {}
+
+    for entry in raw:gmatch("[^%z]+") do
+      local key, val = entry:match("^([^\n]+)\n(.*)$")
+      if key then
+        local rname = key:match("^remote%.(.+)%.url$") or key:match("^remote%.(.+)%.fetch$")
+        if rname and not seen_remote[rname] then
+          seen_remote[rname] = true
+          remotes[#remotes + 1] = rname
+        end
+        local bpr = key:match("^branch%.(.+)%.pushremote$")
+        if bpr then
+          branch_push_remote[bpr] = val
+        end
+        local br = key:match("^branch%.(.+)%.remote$")
+        if br then
+          branch_remote[br] = val
+        end
+      end
+    end
+
+    local lcfg = {
+      remotes = remotes,
+      branch_push_remote = branch_push_remote,
+      branch_remote = branch_remote,
+    }
+    ctx._local_config = lcfg
+    return lcfg
+  end, cancel_hooks)
+
+  ctx.get_remotes = function()
+    local lcfg = ctx.get_local_config()
+    if lcfg and lcfg.remotes and not vim.uv.fs_stat(self.git_dir .. "/remotes") then
+      return lcfg.remotes
+    end
+    return git.remote.list()
+  end
+
+  ctx.get_push_remote_ref = function(branch)
+    if not branch or branch == "(detached)" then
+      return nil
+    end
+    local lcfg = ctx.get_local_config()
+    local pr = lcfg and lcfg.branch_push_remote and lcfg.branch_push_remote[branch]
+    if pr and pr ~= "" then
+      return string.format("%s/%s", pr, branch)
+    end
+    return nil
+  end
+
+  ctx.get_recent_commits = make_shared_async(function()
+    local count = config.values.status.recent_commit_count
+    if count <= 0 then
+      return {}
+    end
+    local order = neogit_state.get({ "NeogitMarginPopup", "-order" }, config.values.commit_order)
+    local args = { "--max-count=" .. tostring(count) }
+    if order and order ~= "" then
+      table.insert(args, "--" .. order .. "-order")
+    end
+    -- Status UI never renders graph for recent commits; pass graph=nil to skip the extra git log --graph process.
+    return git.log.list(args, nil, {}, true)
+  end, cancel_hooks)
+
+  ---Check if branch/history/upstream state is provably identical to the last completed refresh.
+  ---@param status_branch table
+  ---@return boolean
+  function ctx.history_unchanged(status_branch)
+    if not ctx.refs_unchanged or not prev then
+      return false
+    end
+    if prev.head_oid ~= status_branch.oid
+      or prev.head_branch ~= status_branch.head
+      or prev.upstream_ref ~= status_branch.upstream
+      or prev.ab ~= status_branch.ab
+      or prev.config_fp ~= config_fp
+    then
+      return false
+    end
+    return true
+  end
+
+  ---When HEAD is ahead of upstream by A linear non-merge commits (behind == 0) and A < #recent,
+  ---derive both upstream tip commit and exact unmerged list directly from `recent` + `.git/refs`
+  ---without spawning `git log @{upstream}..` or `git log -1 <upstream>`.
+  ---@param status table
+  ---@param remote string|nil
+  ---@param branch string|nil
+  ---@return CommitLogEntry|nil upstream_commit, CommitLogEntry[]|nil unmerged_commits
+  function ctx.resolve_linear_upstream(status, remote, branch)
+    if not status or status.behind ~= 0 or not status.ahead or status.ahead <= 0 then
+      return nil, nil
+    end
+    if config.values.status.recent_commit_count <= status.ahead then
+      return nil, nil
+    end
+
+    local full_ref
+    if remote == "." and branch then
+      full_ref = "refs/heads/" .. branch
+    elseif status.upstream then
+      full_ref = "refs/remotes/" .. status.upstream
+    end
+    if not full_ref then
+      return nil, nil
+    end
+
+    local up_oid = fs_fast.read_ref_oid(self.git_dir, full_ref)
+    if not up_oid then
+      return nil, nil
+    end
+
+    local recent = ctx.get_recent_commits()
+    if not recent or #recent < status.ahead + 1 then
+      return nil, nil
+    end
+    if recent[1].oid ~= status.oid then
+      return nil, nil
+    end
+
+    -- Verify strict single-parent linear chain of length `status.ahead` ending at `up_oid`
+    local unmerged = {}
+    local cur_oid = status.oid
+    for i = 1, status.ahead do
+      local c = recent[i]
+      if not c or c.oid ~= cur_oid then
+        return nil, nil
+      end
+      local parent = c.parent or ""
+      if parent == "" or parent:find(" ", 1, true) then
+        -- Merge commit or root: fall back to git log
+        return nil, nil
+      end
+      unmerged[i] = c
+      cur_oid = parent
+    end
+
+    local tip = recent[status.ahead + 1]
+    if cur_oid ~= up_oid or not tip or tip.oid ~= up_oid then
+      return nil, nil
+    end
+
+    return tip, unmerged
+  end
+
+  return ctx
+end
+
+local PRIORITY_TASKS = {
+  "update_status",
+  "update_recent",
+  "update_tags",
+  "update_branch_information",
+  "update_unpulled",
+  "update_unmerged",
+}
+
+function Repo:tasks(filter, state, ctx)
+  self:_ensure_modules()
+
   local tasks = {}
+  local added = {}
+
+  for _, name in ipairs(PRIORITY_TASKS) do
+    local fn = self.lib[name]
+    if fn then
+      added[name] = true
+      table.insert(tasks, function()
+        local start = vim.uv.now()
+        fn(state, filter, ctx)
+        logger.debug(("[REPO]: Refreshed %s in %d ms"):format(name, vim.uv.now() - start))
+      end)
+    end
+  end
+
   for name, fn in pairs(self.lib) do
-    table.insert(tasks, function()
-      local start = vim.uv.now()
-      fn(state, filter)
-      logger.debug(("[REPO]: Refreshed %s in %d ms"):format(name, vim.uv.now() - start))
-    end)
+    if not added[name] then
+      table.insert(tasks, function()
+        local start = vim.uv.now()
+        fn(state, filter, ctx)
+        logger.debug(("[REPO]: Refreshed %s in %d ms"):format(name, vim.uv.now() - start))
+      end)
+    end
   end
 
   return tasks
@@ -324,8 +696,11 @@ function Repo:refresh(opts)
     filter = DEFAULT_FILTER
   end
 
+  local ctx = self:_create_refresh_ctx()
+  local next_state = self:current_state(start)
+
   local task
-  task = a.util.run_all(self:tasks(filter, self:current_state(start)), function()
+  task = a.util.run_all(self:tasks(filter, next_state, ctx), function()
     if task:cancelled() then
       logger.debug("[REPO]: (" .. start .. ") Refresh cancelled before completion")
       return
@@ -333,8 +708,27 @@ function Repo:refresh(opts)
 
     logger.debug("[REPO]: (" .. start .. ") Refreshes complete in " .. timestamp() - start .. " ms")
     self:set_state(start)
+
+    local snap_branch = ctx._status_branch
+    self._meta_cache = {
+      refs_fp = ctx.refs_fp,
+      stash_fp = ctx.stash_fp,
+      config_fp = ctx.config_fp,
+      local_config = ctx._local_config,
+      head_oid = snap_branch and snap_branch.oid or next_state.head.oid,
+      head_branch = snap_branch and snap_branch.head or next_state.head.branch,
+      upstream_ref = snap_branch and snap_branch.upstream or next_state.upstream.ref,
+      ab = snap_branch and snap_branch.ab or nil,
+      recent_count = config.values.status.recent_commit_count,
+      recent_order = neogit_state.get({ "NeogitMarginPopup", "-order" }, config.values.commit_order),
+      recent_shortstat = neogit_state.get({ "margin", "shortstat" }, false),
+      recent_date_fmt = config.values.log_date_format,
+      timestamp_ms = vim.uv.now(),
+    }
+
     self:run_callbacks(start)
   end)
+  table.insert(task._cancel_extra, ctx.cancel)
   self._refresh_task = task
 end
 

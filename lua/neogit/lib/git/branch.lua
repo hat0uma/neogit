@@ -428,8 +428,12 @@ end
 local INITIAL_COMMIT = "(initial)"
 
 ---@param state NeogitRepoState
-local function update_branch_information(state)
-  local status = M.status()
+local function update_branch_information(state, _, ctx)
+  local status = ctx and ctx.get_status_snapshot().branch or M.status()
+
+  if ctx and ctx.history_unchanged(status) then
+    return
+  end
 
   state.upstream.ref = nil
   state.upstream.remote = nil
@@ -450,35 +454,82 @@ local function update_branch_information(state)
   state.head.detached = status.detached
 
   if status.oid and status.oid ~= INITIAL_COMMIT then
-    state.head.abbrev = git.rev_parse.abbreviate_commit(status.oid)
-    state.head.commit_message = git.log.message(status.oid)
+    -- Reuse HEAD abbrev & subject from recent commits (already fetched in parallel) when available
+    local head_commit
+    if ctx and config.values.status.recent_commit_count > 0 then
+      local recent = ctx.get_recent_commits()
+      if recent and recent[1] and recent[1].oid == status.oid then
+        head_commit = recent[1]
+      end
+    end
+
+    if head_commit then
+      state.head.abbrev = head_commit.abbreviated_commit
+      state.head.commit_message = head_commit.subject
+    else
+      state.head.abbrev = git.rev_parse.abbreviate_commit(status.oid)
+      state.head.commit_message = git.log.message(status.oid)
+    end
+
+    local lcfg = ctx and ctx.get_local_config() or nil
 
     if status.upstream then
-      local remote, branch = git.branch.parse_remote_branch(status.upstream)
+      local remote, branch
+      local cfg_remote = lcfg and lcfg.branch_remote and status.head and lcfg.branch_remote[status.head]
+      if cfg_remote == "." then
+        remote = "."
+        branch = status.upstream
+      elseif cfg_remote and status.upstream:sub(1, #cfg_remote + 1) == (cfg_remote .. "/") then
+        remote = cfg_remote
+        branch = status.upstream:sub(#cfg_remote + 2)
+      else
+        remote, branch = git.branch.parse_remote_branch(status.upstream)
+      end
+
       state.upstream.remote = remote
       state.upstream.branch = branch
       state.upstream.ref = status.upstream
 
-      local commit = git.log.list({ status.upstream, "--max-count=1" }, nil, {}, true)[1]
-      if commit then
-        state.upstream.oid = commit.oid
-        state.upstream.commit_message = commit.subject
-        state.upstream.abbrev = git.rev_parse.abbreviate_commit(commit.oid)
+      if status.ahead == 0 and status.behind == 0 then
+        state.upstream.oid = status.oid
+        state.upstream.commit_message = state.head.commit_message
+        state.upstream.abbrev = state.head.abbrev
+      else
+        local commit = ctx and ctx.resolve_linear_upstream(status, remote, branch) or nil
+        if not commit then
+          commit = git.log.list({ status.upstream, "--max-count=1" }, nil, {}, true)[1]
+        end
+        if commit then
+          state.upstream.oid = commit.oid
+          state.upstream.commit_message = commit.subject
+          state.upstream.abbrev = commit.abbreviated_commit or git.rev_parse.abbreviate_commit(commit.oid)
+        end
       end
     end
 
-    local pushRemote = git.branch.pushRemote_ref()
+    local pushRemote
+    if ctx then
+      pushRemote = ctx.get_push_remote_ref(status.head)
+    else
+      pushRemote = git.branch.pushRemote_ref()
+    end
     if pushRemote and not status.detached then
       local remote, branch = pushRemote:match("([^/]+)/(.+)")
       state.pushRemote.ref = pushRemote
       state.pushRemote.remote = remote
       state.pushRemote.branch = branch
 
-      local commit = git.log.list({ pushRemote, "--max-count=1" }, nil, {}, true)[1]
-      if commit then
-        state.pushRemote.oid = commit.oid
-        state.pushRemote.commit_message = commit.subject
-        state.pushRemote.abbrev = git.rev_parse.abbreviate_commit(commit.oid)
+      if pushRemote == state.upstream.ref and state.upstream.oid then
+        state.pushRemote.oid = state.upstream.oid
+        state.pushRemote.commit_message = state.upstream.commit_message
+        state.pushRemote.abbrev = state.upstream.abbrev
+      else
+        local commit = git.log.list({ pushRemote, "--max-count=1" }, nil, {}, true)[1]
+        if commit then
+          state.pushRemote.oid = commit.oid
+          state.pushRemote.commit_message = commit.subject
+          state.pushRemote.abbrev = commit.abbreviated_commit or git.rev_parse.abbreviate_commit(commit.oid)
+        end
       end
     end
   end

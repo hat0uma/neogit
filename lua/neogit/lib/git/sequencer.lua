@@ -38,12 +38,20 @@ function M.update_sequencer_status(state)
 
   if cherry_head:exists() then
     state.sequencer.head = "CHERRY_PICK_HEAD"
-    state.sequencer.head_oid = vim.trim(git.repo:worktree_git_path("CHERRY_PICK_HEAD"):read())
+    state.sequencer.head_oid = vim.trim(cherry_head:read())
     state.sequencer.status = "cherry_pick"
   elseif revert_head:exists() then
     state.sequencer.head = "REVERT_HEAD"
-    state.sequencer.head_oid = vim.trim(git.repo:worktree_git_path("REVERT_HEAD"):read())
+    state.sequencer.head_oid = vim.trim(revert_head:read())
     state.sequencer.status = "revert"
+  end
+
+  local todo = git.repo:worktree_git_path("sequencer/todo")
+  local todo_exists = todo:exists()
+
+  -- Skip HEAD rev-parse / log lookups entirely when no cherry-pick or revert is in progress.
+  if state.sequencer.status == "none" and not todo_exists then
+    return
   end
 
   local HEAD_oid = git.rev_parse.oid("HEAD")
@@ -56,8 +64,7 @@ function M.update_sequencer_status(state)
     })
   end
 
-  local todo = git.repo:worktree_git_path("sequencer/todo")
-  if todo:exists() then
+  if todo_exists then
     for line in todo:iter() do
       if line:match("^[^#]") and line ~= "" then
         local oid = line:match("^%w+ (%x+)")

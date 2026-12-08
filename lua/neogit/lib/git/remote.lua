@@ -1,5 +1,6 @@
 local git = require("neogit.lib.git")
 local util = require("neogit.lib.util")
+local fs_fast = require("neogit.lib.git.fs_fast")
 
 ---@class NeogitGitRemote
 local M = {}
@@ -60,10 +61,33 @@ function M.prune(name)
   return git.cli.remote.prune.args(name).call():success()
 end
 
+local remote_list_cache = {}
+
 ---@return string[]
-M.list = util.memoize(function()
+function M.list()
+  local git_dir = git.repo.git_dir
+  if git_dir and git_dir ~= "" then
+    local cfg_fp = fs_fast.config_fingerprint(git_dir)
+    local cached = remote_list_cache[git_dir]
+    if cached and cached.cfg_fp == cfg_fp then
+      return { unpack(cached.remotes) }
+    end
+
+    if not vim.uv.fs_stat(git_dir .. "/remotes") and not vim.uv.fs_stat(git_dir .. "/branches") then
+      local lcfg = fs_fast.read_local_config(git_dir)
+      if lcfg and lcfg.remotes then
+        remote_list_cache[git_dir] = { cfg_fp = cfg_fp, remotes = lcfg.remotes }
+        return { unpack(lcfg.remotes) }
+      end
+    end
+
+    local remotes = git.cli.remote.call({ hidden = true }).stdout
+    remote_list_cache[git_dir] = { cfg_fp = cfg_fp, remotes = remotes }
+    return { unpack(remotes) }
+  end
+
   return git.cli.remote.call({ hidden = true }).stdout
-end)
+end
 
 ---@param name string
 ---@return string[]

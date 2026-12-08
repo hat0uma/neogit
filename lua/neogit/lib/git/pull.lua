@@ -16,8 +16,16 @@ function M.pull_interactive(remote, branch, args)
   return result
 end
 
-local function update_unpulled(state)
-  local status = git.branch.status()
+local function update_unpulled(state, _, ctx)
+  local status = ctx and ctx.get_status_snapshot().branch or git.branch.status()
+
+  if
+    ctx
+    and ctx.history_unchanged(status)
+    and ctx.prev_cache.recent_shortstat == require("neogit.lib.state").get({ "margin", "shortstat" }, false)
+  then
+    return
+  end
 
   state.upstream.unpulled.items = {}
   state.pushRemote.unpulled.items = {}
@@ -26,17 +34,31 @@ local function update_unpulled(state)
     return
   end
 
-  if status.upstream then
-    state.upstream.unpulled.items =
-      util.filter_map(git.log.list({ "..@{upstream}" }, nil, {}, true), git.log.present_commit)
+  local remotes = ctx and ctx.get_remotes() or nil
+  local function present(c)
+    return git.log.present_commit(c, remotes)
   end
 
-  local pushRemote = git.branch.pushRemote_ref()
+  if status.upstream then
+    if status.behind ~= 0 then
+      state.upstream.unpulled.items =
+        util.filter_map(git.log.list({ "..@{upstream}" }, nil, {}, true), present)
+    end
+  end
+
+  local pushRemote
+  if ctx then
+    pushRemote = ctx.get_push_remote_ref(status.head)
+  else
+    pushRemote = git.branch.pushRemote_ref()
+  end
   if pushRemote then
-    state.pushRemote.unpulled.items = util.filter_map(
-      git.log.list({ string.format("..%s", pushRemote) }, nil, {}, true),
-      git.log.present_commit
-    )
+    if pushRemote == status.upstream then
+      state.pushRemote.unpulled.items = state.upstream.unpulled.items
+    else
+      state.pushRemote.unpulled.items =
+        util.filter_map(git.log.list({ string.format("..%s", pushRemote) }, nil, {}, true), present)
+    end
   end
 end
 

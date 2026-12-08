@@ -1,4 +1,5 @@
 local git = require("neogit.lib.git")
+local fs_fast = require("neogit.lib.git.fs_fast")
 
 ---@class NeogitGitTag
 local M = {}
@@ -59,8 +60,19 @@ end
 local tag_pattern = "(.-)%-([0-9]+)%-g%x+$"
 
 function M.register(meta)
-  meta.update_tags = function(state)
+  meta.update_tags = function(state, _, ctx)
+    if ctx and ctx.refs_unchanged then
+      local status = ctx.get_status_snapshot().branch
+      if ctx.history_unchanged(status) then
+        return
+      end
+    end
+
     state.head.tag = { name = nil, distance = nil, oid = nil }
+
+    if fs_fast.has_any_tags(state.git_dir) == false then
+      return
+    end
 
     local tag = git.cli.describe.long.tags.args("HEAD").call({ hidden = true, ignore_error = true }).stdout
     if #tag == 1 then

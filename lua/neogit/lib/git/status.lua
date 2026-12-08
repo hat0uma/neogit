@@ -87,7 +87,7 @@ local function item_collection(state, section, filter)
   return Collection.new(items):key_by("name")
 end
 
-local function update_status(state, filter)
+local function update_status(state, filter, ctx)
   local old_files = {
     staged_files = item_collection(state, "staged", filter),
     unstaged_files = item_collection(state, "unstaged", filter),
@@ -98,19 +98,28 @@ local function update_status(state, filter)
   state.untracked.items = {}
   state.unstaged.items = {}
 
-  local result = git.cli.status.null_separated.porcelain(2).call { hidden = true, remove_ansi = false }
-  result = vim.split(result.stdout[1] or "", "\n")
-  result = util.collect(result, function(line, collection)
-    if line == "" then
-      return
-    end
+  local entries
+  if ctx and ctx.get_status_snapshot then
+    entries = ctx.get_status_snapshot().entries
+  else
+    local result = git.cli.status.null_separated.porcelain(2).call { hidden = true, remove_ansi = false }
+    result = vim.split(result.stdout[1] or "", "\n")
+    result = util.collect(result, function(line, collection)
+      if line == "" then
+        return
+      end
 
-    if line ~= "" and (line:match("^[12u]%s[%u%s%.%?!][%u%s%.%?!]%s") or line:match("^[%?!#]%s")) then
-      table.insert(collection, line)
-    else
-      collection[#collection] = ("%s\t%s"):format(collection[#collection], line)
+      if line ~= "" and (line:match("^[12u]%s[%u%s%.%?!][%u%s%.%?!]%s") or line:match("^[%?!#]%s")) then
+        table.insert(collection, line)
+      else
+        collection[#collection] = ("%s\t%s"):format(collection[#collection], line)
+      end
+    end)
+    entries = {}
+    for i = 1, #result do
+      entries[i] = { raw = result[i] }
     end
-  end)
+  end
 
   -- kinds:
   -- u = Unmerged
@@ -118,7 +127,8 @@ local function update_status(state, filter)
   -- 2 = Renamed/Copied Entries
   -- ? = Untracked
   -- ! = Ignored
-  for _, l in ipairs(result) do
+  for _, entry in ipairs(entries) do
+    local l = entry.raw
     local kind, rest = l:match(match_kind)
     if kind == "u" then
       local mode, _, _, _, _, _, _, _, _, name = rest:match(match_u)
@@ -172,7 +182,14 @@ local function update_status(state, filter)
         )
       end
     elseif kind == "2" then
-      local mode_staged, mode_unstaged, submodule, mH, mI, mW, _, _, _, name, orig_name = rest:match(match_2)
+      local mode_staged, mode_unstaged, submodule, mH, mI, mW, _, _, _, name, orig_name
+      if entry.orig_name ~= nil then
+        mode_staged, mode_unstaged, submodule, mH, mI, mW, _, _, _, name =
+          rest:match("(.)(.) (....) (%d+) (%d+) (%d+) (%w+) (%w+) (%a%d+) (.+)")
+        orig_name = entry.orig_name
+      else
+        mode_staged, mode_unstaged, submodule, mH, mI, mW, _, _, _, name, orig_name = rest:match(match_2)
+      end
       local file_mode = { head = mH, index = mI, worktree = mW }
       local submodule = parse_submodule_status(submodule)
 

@@ -31,8 +31,16 @@ function M.auto_setup_remote(branch)
   ) == true
 end
 
-local function update_unmerged(state)
-  local status = git.branch.status()
+local function update_unmerged(state, _, ctx)
+  local status = ctx and ctx.get_status_snapshot().branch or git.branch.status()
+
+  if
+    ctx
+    and ctx.history_unchanged(status)
+    and ctx.prev_cache.recent_shortstat == require("neogit.lib.state").get({ "margin", "shortstat" }, false)
+  then
+    return
+  end
 
   state.upstream.unmerged.items = {}
   state.pushRemote.unmerged.items = {}
@@ -41,15 +49,43 @@ local function update_unmerged(state)
     return
   end
 
-  if status.upstream then
-    state.upstream.unmerged.items =
-      util.filter_map(git.log.list({ "@{upstream}.." }, nil, {}, true), git.log.present_commit)
+  local remotes = ctx and ctx.get_remotes() or nil
+  local function present(c)
+    return git.log.present_commit(c, remotes)
   end
 
-  local pushRemote = require("neogit.lib.git").branch.pushRemote_ref()
+  if status.upstream then
+    if status.ahead ~= 0 then
+      local linear_unmerged
+      if ctx then
+        local lcfg = ctx.get_local_config()
+        local cfg_remote = lcfg and lcfg.branch_remote and status.head and lcfg.branch_remote[status.head]
+        local remote, branch
+        if cfg_remote == "." then
+          remote = "."
+          branch = status.upstream
+        end
+        _, linear_unmerged = ctx.resolve_linear_upstream(status, remote, branch)
+      end
+
+      local list = linear_unmerged or git.log.list({ "@{upstream}.." }, nil, {}, true)
+      state.upstream.unmerged.items = util.filter_map(list, present)
+    end
+  end
+
+  local pushRemote
+  if ctx then
+    pushRemote = ctx.get_push_remote_ref(status.head)
+  else
+    pushRemote = require("neogit.lib.git").branch.pushRemote_ref()
+  end
   if pushRemote then
-    state.pushRemote.unmerged.items =
-      util.filter_map(git.log.list({ pushRemote .. ".." }, nil, {}, true), git.log.present_commit)
+    if pushRemote == status.upstream then
+      state.pushRemote.unmerged.items = state.upstream.unmerged.items
+    else
+      state.pushRemote.unmerged.items =
+        util.filter_map(git.log.list({ pushRemote .. ".." }, nil, {}, true), present)
+    end
   end
 end
 
