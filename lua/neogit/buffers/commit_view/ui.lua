@@ -55,14 +55,16 @@ function M.SignatureBlock(signature_block)
 end
 
 function M.CommitView(info, overview, signature_block, item_filter)
+  local overview_files = overview.files
+  local diffs = info.diffs
   if item_filter then
-    overview.files = util.filter_map(overview.files, function(file)
+    overview_files = util.filter_map(overview.files, function(file)
       if vim.tbl_contains(item_filter, vim.trim(file.path)) then
         return file
       end
     end)
 
-    info.diffs = util.filter_map(info.diffs, function(diff)
+    diffs = util.filter_map(info.diffs, function(diff)
       if vim.tbl_contains(item_filter, vim.trim(diff.file)) then
         return diff
       end
@@ -76,9 +78,9 @@ function M.CommitView(info, overview, signature_block, item_filter)
     text(""),
     M.SignatureBlock(signature_block),
     text(overview.summary),
-    col(map(overview.files, M.OverviewFile), { tag = "OverviewFileList" }),
+    col(map(overview_files, M.OverviewFile), { tag = "OverviewFileList" }),
     text(""),
-    col(map(info.diffs, Diff), { tag = "DiffList" }),
+    col(map(diffs, Diff), { tag = "DiffList" }),
   }
 end
 

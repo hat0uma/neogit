@@ -179,6 +179,180 @@ function M.parse(raw)
   return commits
 end
 
+local SIGNATURE_HEADER_SKIP = {
+  Merge = true,
+  Author = true,
+  AuthorDate = true,
+  Commit = true,
+  CommitDate = true,
+}
+
+---Parse combined `git show --no-color --format=fuller --stat --patch [--show-signature]` output
+---into `(commit_info, commit_overview, commit_signature)` in a single pass (1 git process instead of 3).
+---@param raw string[]
+---@param with_signature? boolean
+---@return CommitLogEntry|nil, CommitOverview, string[]
+function M.parse_show_combined(raw, with_signature)
+  local overview_parser = require("neogit.buffers.commit_view.parsing")
+  local n = #raw
+  local idx = 1
+
+  -- Skip optional annotated tag header lines (`tag <name>`, `Tagger:`, etc.) before `commit <full-oid>`
+  while idx <= n and not raw[idx]:match("^commit %x%x%x%x%x%x%x+%s*$") do
+    idx = idx + 1
+  end
+  if idx > n then
+    return nil, { summary = "", files = {} }, {}
+  end
+
+  local line = raw[idx]
+  local commit = {}
+  local s1, star, s2
+  s1, star, s2, commit.oid = line:match(commit_header_pat)
+  if not commit.oid or commit.oid == "" then
+    return nil, { summary = "", files = {} }, {}
+  end
+
+  idx = idx + 1
+  local start_idx = #s1 + #s2 + #star
+  local function lpeek()
+    local l = raw[idx]
+    if not l then
+      return nil
+    end
+    return start_idx > 0 and l:sub(start_idx + 1) or l
+  end
+
+  -- Collect optional `--show-signature` output appearing between `commit <oid>` and standard commit headers
+  local signature = {}
+  if with_signature then
+    while idx <= n do
+      local l = lpeek()
+      if not l or l:find("^%s*$") then
+        break
+      end
+      local key = l:match("^(%w+):")
+      if key and SIGNATURE_HEADER_SKIP[key] then
+        break
+      end
+      signature[#signature + 1] = l
+      idx = idx + 1
+    end
+  end
+
+  -- Parse commit headers (`Merge:`, `Author:`, `AuthorDate:`, `Commit:`, `CommitDate:`)
+  while idx <= n do
+    local l = lpeek()
+    if not l or l:find("^%s*$") or l == "---" then
+      break
+    end
+    local w = l:match("^(%w+):")
+    if w == "Merge" then
+      commit.merge = l:match("Merge:%s*(%w+) (%w+)")
+    elseif w == "Author" then
+      commit.author_name, commit.author_email = l:match("Author:%s*(.+) <(.+)>")
+    elseif w == "AuthorDate" then
+      commit.author_date = l:match("AuthorDate:%s*(.+)")
+    elseif w == "Commit" then
+      commit.committer_name, commit.committer_email = l:match("Commit:%s*(.+) <(.+)>")
+    elseif w == "CommitDate" then
+      commit.committer_date = l:match("CommitDate:%s*(.+)")
+    else
+      -- Stop before non-header content (e.g. stat block on empty-message commits)
+      break
+    end
+    idx = idx + 1
+  end
+
+  commit.description = {}
+  commit.diffs = {}
+
+  -- Consume blank line after headers
+  if idx <= n and lpeek() == "" then
+    idx = idx + 1
+  end
+
+  -- Parse indented commit message lines
+  while idx <= n do
+    local l = lpeek()
+    if not l or not l:match("^    ") or vim.startswith(l, "diff") then
+      break
+    end
+    commit.description[#commit.description + 1] = l:gsub("^%s*", "")
+    idx = idx + 1
+  end
+
+  -- Skip separator line (`---` for normal `--stat --patch`, or blank line for merge/empty commits)
+  while idx <= n do
+    local l = lpeek()
+    if l == "" or l == "---" then
+      idx = idx + 1
+    else
+      break
+    end
+  end
+
+  -- Collect `--stat` overview lines (indented by a single space) before `diff --git` / `diff --cc`
+  local stat_lines = {}
+  while idx <= n do
+    local l = lpeek()
+    if not l or l == "" or vim.startswith(l, "diff ") then
+      break
+    end
+    stat_lines[#stat_lines + 1] = l
+    idx = idx + 1
+  end
+
+  local overview
+  if #stat_lines > 0 then
+    -- `parse_commit_overview` expects raw[1] to be the `--oneline` header and parses 2..#raw-1 + summary raw[#raw]
+    local wrapped = { commit.oid }
+    for i = 1, #stat_lines do
+      wrapped[i + 1] = stat_lines[i]
+    end
+    overview = overview_parser.parse_commit_overview(wrapped)
+  else
+    overview = { summary = "", files = {} }
+  end
+
+  -- Skip blank lines between stat block and patch diffs
+  while idx <= n and lpeek() == "" do
+    idx = idx + 1
+  end
+
+  -- Parse patch diff blocks
+  local current_diff = {}
+  local in_diff = false
+  while idx <= n do
+    local l = lpeek()
+    if not l or vim.startswith(l, "diff ") then
+      if in_diff then
+        commit.diffs[#commit.diffs + 1] = git.diff.parse(current_diff, {})
+        current_diff = {}
+      end
+      in_diff = true
+    elseif l == "" then
+      if in_diff then
+        commit.diffs[#commit.diffs + 1] = git.diff.parse(current_diff, {})
+        current_diff = {}
+      end
+      break
+    end
+
+    if l and in_diff then
+      current_diff[#current_diff + 1] = l
+    else
+      break
+    end
+    idx = idx + 1
+  end
+  if in_diff and #current_diff > 0 then
+    commit.diffs[#commit.diffs + 1] = git.diff.parse(current_diff, {})
+  end
+
+  return commit, overview, signature
+end
+
 local function make_commit(entry, graph)
   entry.graph = graph
   entry.description = { entry.subject, entry.body }
@@ -743,7 +917,7 @@ end
 ---@param commit string Hash of commit
 ---@return string[] The stderr output of the command
 function M.verify_commit(commit)
-  return git.cli["verify-commit"].args(commit).call({ ignore_error = true }).stderr
+  return git.cli["verify-commit"].args(commit).call({ hidden = true, ignore_error = true }).stderr
 end
 
 ---@class CommitBranchInfo

@@ -47,27 +47,128 @@ local M = {
   instance = nil,
 }
 
+local commit_cache = {}
+local commit_cache_order = {}
+local COMMIT_CACHE_MAX = 16
+
+local function is_full_oid(id)
+  return type(id) == "string" and #id == 40 and id:match("^%x+$") ~= nil
+end
+
+local function cache_get(key)
+  return commit_cache[key]
+end
+
+local function cache_put(key, val)
+  if not commit_cache[key] then
+    commit_cache_order[#commit_cache_order + 1] = key
+    if #commit_cache_order > COMMIT_CACHE_MAX then
+      local oldest = table.remove(commit_cache_order, 1)
+      commit_cache[oldest] = nil
+    end
+  end
+  commit_cache[key] = val
+end
+
+function M.invalidate_cache()
+  commit_cache = {}
+  commit_cache_order = {}
+end
+
+---Fetch commit info, stat overview, and optional signature in a SINGLE fast `git show` process.
+---@param commit_id string
+---@return CommitInfo, CommitOverview, string[]
+local function fetch_commit_data(commit_id)
+  local verify = config.values.commit_view.verify_commit and true or false
+  local date_fmt = config.values.commit_date_format
+  local pager = config.values.log_pager
+  local pager_key = type(pager) == "table" and table.concat(pager, "\1") or tostring(pager or "")
+  local cache_key
+  if is_full_oid(commit_id) then
+    cache_key = table.concat({
+      git.repo.worktree_root or "",
+      commit_id,
+      verify and "1" or "0",
+      date_fmt or "",
+      pager_key,
+    }, "\0")
+    local cached = cache_get(cache_key)
+    if cached then
+      return cached.commit_info, cached.commit_overview, cached.commit_signature
+    end
+  end
+
+  local cmd = git.cli.show.format("fuller").args("--no-color", "--stat", "--patch")
+  if verify then
+    cmd = cmd.args("--show-signature")
+  end
+  if date_fmt ~= nil then
+    cmd = cmd.args("--date=format:" .. date_fmt)
+  end
+  cmd = cmd.args(commit_id)
+
+  local res = cmd.call { hidden = true, trim = false, remove_ansi = false }
+  local lines = res.stdout
+  if res.stdout_raw and res.stdout_raw:find("\r", 1, true) then
+    lines = vim.split(res.stdout_raw:gsub("\r", ""), "\n", { plain = true })
+  end
+
+  local commit_info, commit_overview, commit_signature = git.log.parse_show_combined(lines, verify)
+  if not commit_info then
+    -- Fallback to legacy path if git show returned an unexpected format
+    local legacy_cmd = git.cli.show.format("fuller").args(commit_id)
+    if date_fmt ~= nil then
+      legacy_cmd = legacy_cmd.args("--date=format:" .. date_fmt)
+    end
+    commit_info = git.log.parse(legacy_cmd.call({ hidden = true, trim = false }).stdout)[1]
+    commit_overview =
+      parser.parse_commit_overview(git.cli.show.stat.oneline.args(commit_id).call({ hidden = true }).stdout)
+    commit_signature = verify and git.log.verify_commit(commit_id) or {}
+  elseif verify and res.stderr_raw and res.stderr_raw ~= "" then
+    -- When signature verification errors (e.g. missing gpg.ssh.allowedSignersFile or broken gpg),
+    -- `git show --show-signature` emits "No signature" on stdout and the real error on stderr.
+    local err_lines = {}
+    for _, el in ipairs(vim.split(res.stderr_raw:gsub("\r", ""), "\n", { plain = true })) do
+      if el ~= "" then
+        err_lines[#err_lines + 1] = el
+      end
+    end
+    if #err_lines > 0 then
+      if #commit_signature == 0 or (#commit_signature == 1 and commit_signature[1] == "No signature") then
+        commit_signature = err_lines
+      else
+        for _, el in ipairs(err_lines) do
+          commit_signature[#commit_signature + 1] = el
+        end
+      end
+    end
+  end
+
+  commit_info.commit_arg = commit_id
+
+  if cache_key then
+    cache_put(cache_key, {
+      commit_info = commit_info,
+      commit_overview = commit_overview,
+      commit_signature = commit_signature,
+    })
+  end
+
+  return commit_info, commit_overview, commit_signature
+end
+
 ---Creates a new CommitViewBuffer
 ---@param commit_id string the id of the commit/tag
 ---@param filter? string[] Filter diffs to filepaths in table
 ---@return CommitViewBuffer
 function M.new(commit_id, filter)
-  local cmd = git.cli.show.format("fuller").args(commit_id)
-  if config.values.commit_date_format ~= nil then
-    cmd = cmd.args("--date=format:" .. config.values.commit_date_format)
-  end
-  local commit_info = git.log.parse(cmd.call({ trim = false }).stdout)[1]
-
-  commit_info.commit_arg = commit_id
-
-  local commit_overview =
-    parser.parse_commit_overview(git.cli.show.stat.oneline.args(commit_id).call({ hidden = true }).stdout)
+  local commit_info, commit_overview, commit_signature = fetch_commit_data(commit_id)
 
   local instance = {
     item_filter = filter,
     commit_info = commit_info,
     commit_overview = commit_overview,
-    commit_signature = config.values.commit_view.verify_commit and git.log.verify_commit(commit_id) or {},
+    commit_signature = commit_signature,
     buffer = nil,
   }
 
@@ -136,17 +237,12 @@ end
 function M:update(commit_id, filter)
   assert(commit_id, "commit id cannot be nil")
 
-  local commit_info =
-    git.log.parse(git.cli.show.format("fuller").args(commit_id).call({ trim = false }).stdout)[1]
-  local commit_overview =
-    parser.parse_commit_overview(git.cli.show.stat.oneline.args(commit_id).call({ hidden = true }).stdout)
-
-  commit_info.commit_arg = commit_id
+  local commit_info, commit_overview, commit_signature = fetch_commit_data(commit_id)
 
   self.item_filter = filter
   self.commit_info = commit_info
   self.commit_overview = commit_overview
-  self.commit_signature = config.values.commit_view.verify_commit and git.log.verify_commit(commit_id) or {}
+  self.commit_signature = commit_signature
 
   self.buffer.ui:render(
     unpack(ui.CommitView(self.commit_info, self.commit_overview, self.commit_signature, self.item_filter))
