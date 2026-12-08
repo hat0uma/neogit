@@ -65,6 +65,11 @@ end
 
 ---@return table|nil
 local function get_snapshot()
+  -- When GIT_CONFIG overrides the config file, unscoped `git config --list` reads only that file
+  -- instead of local/global scopes; bypass snapshot so scoped lookups match git directly.
+  if vim.env.GIT_CONFIG and vim.env.GIT_CONFIG ~= "" then
+    return nil
+  end
   local git_dir = git.repo and git.repo.git_dir or ""
   local worktree_git_dir = git.repo and git.repo.worktree_git_dir or ""
   if git_dir == "" then

@@ -458,7 +458,16 @@ local INITIAL_COMMIT = "(initial)"
 
 ---@param state NeogitRepoState
 local function update_branch_information(state, _, ctx)
-  local status = ctx and ctx.get_status_snapshot().branch or M.status()
+  local status
+  if ctx and ctx.get_status_snapshot then
+    local snap = ctx.get_status_snapshot()
+    if not snap then
+      return
+    end
+    status = snap.branch
+  else
+    status = M.status()
+  end
 
   if ctx and ctx.history_unchanged(status) then
     return

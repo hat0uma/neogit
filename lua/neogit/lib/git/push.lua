@@ -32,7 +32,16 @@ function M.auto_setup_remote(branch)
 end
 
 local function update_unmerged(state, _, ctx)
-  local status = ctx and ctx.get_status_snapshot().branch or git.branch.status()
+  local status
+  if ctx and ctx.get_status_snapshot then
+    local snap = ctx.get_status_snapshot()
+    if not snap then
+      return
+    end
+    status = snap.branch
+  else
+    status = git.branch.status()
+  end
 
   if
     ctx

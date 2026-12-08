@@ -62,7 +62,11 @@ local tag_pattern = "(.-)%-([0-9]+)%-g%x+$"
 function M.register(meta)
   meta.update_tags = function(state, _, ctx)
     if ctx and ctx.refs_unchanged then
-      local status = ctx.get_status_snapshot().branch
+      local snap = ctx.get_status_snapshot()
+      if not snap then
+        return
+      end
+      local status = snap.branch
       if ctx.history_unchanged(status) then
         return
       end

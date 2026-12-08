@@ -17,7 +17,16 @@ function M.pull_interactive(remote, branch, args)
 end
 
 local function update_unpulled(state, _, ctx)
-  local status = ctx and ctx.get_status_snapshot().branch or git.branch.status()
+  local status
+  if ctx and ctx.get_status_snapshot then
+    local snap = ctx.get_status_snapshot()
+    if not snap then
+      return
+    end
+    status = snap.branch
+  else
+    status = git.branch.status()
+  end
 
   if
     ctx

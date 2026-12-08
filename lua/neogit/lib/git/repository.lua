@@ -413,9 +413,14 @@ function Repo:_create_refresh_ctx()
   ctx.get_status_snapshot = make_shared_async(function()
     local res = git.cli.status.null_separated.porcelain(2).branch.call {
       hidden = true,
+      ignore_error = true,
       remove_ansi = false,
       trim = false,
     }
+    if not res or res.code ~= 0 then
+      ctx.status_failed = true
+      return nil
+    end
     local snap
     if res.stdout_raw ~= nil then
       snap = parse_porcelain_v2_z(res.stdout_raw)
@@ -429,7 +434,7 @@ function Repo:_create_refresh_ctx()
   end, cancel_hooks)
 
   ctx.get_local_config = make_shared_async(function()
-    if prev and prev.config_fp == config_fp and prev.local_config then
+    if prev and not prev.has_external_config and prev.config_fp == config_fp and prev.local_config then
       ctx._local_config = prev.local_config
       return prev.local_config
     end
@@ -440,22 +445,37 @@ function Repo:_create_refresh_ctx()
       return parsed
     end
 
-    -- Fallback when .git/config contains [include]/[includeIf]
-    local res = git.cli.config.list.null._local.includes.call {
+    -- Includes, worktreeConfig, or legacy config syntax present: mark external so neither
+    -- local_config nor history_unchanged is cached indefinitely against only .git/config.
+    ctx.has_external_config = true
+    local res = git.cli.config.list.show_scope.null.includes.call {
       hidden = true,
       ignore_error = true,
       remove_ansi = false,
       trim = false,
     }
-    local raw = res.stdout_raw or table.concat(res.stdout or {}, "\0")
+    local raw = (res and res.stdout_raw) or ""
     local remotes = {}
     local seen_remote = {}
     local branch_push_remote = {}
     local branch_remote = {}
 
-    for entry in raw:gmatch("[^%z]+") do
-      local key, val = entry:match("^([^\n]+)\n(.*)$")
-      if key then
+    local pos = 1
+    local len = #raw
+    while pos <= len do
+      local s_end = raw:find("\0", pos, true)
+      if not s_end then
+        break
+      end
+      local kv_end = raw:find("\0", s_end + 1, true)
+      if not kv_end then
+        break
+      end
+      local kv = raw:sub(s_end + 1, kv_end - 1)
+      local nl = kv:find("\n", 1, true)
+      if nl then
+        local key = kv:sub(1, nl - 1)
+        local val = kv:sub(nl + 1)
         local rname = key:match("^remote%.(.+)%.url$") or key:match("^remote%.(.+)%.fetch$")
         if rname and not seen_remote[rname] then
           seen_remote[rname] = true
@@ -470,6 +490,7 @@ function Repo:_create_refresh_ctx()
           branch_remote[br] = val
         end
       end
+      pos = kv_end + 1
     end
 
     local lcfg = {
@@ -483,7 +504,7 @@ function Repo:_create_refresh_ctx()
 
   ctx.get_remotes = function()
     local lcfg = ctx.get_local_config()
-    if lcfg and lcfg.remotes and not vim.uv.fs_stat(self.git_dir .. "/remotes") then
+    if lcfg and not ctx.has_external_config and lcfg.remotes then
       return lcfg.remotes
     end
     return git.remote.list()
@@ -519,7 +540,7 @@ function Repo:_create_refresh_ctx()
   ---@param status_branch table
   ---@return boolean
   function ctx.history_unchanged(status_branch)
-    if not ctx.refs_unchanged or not prev then
+    if not status_branch or not ctx.refs_unchanged or not prev or prev.has_external_config then
       return false
     end
     if prev.head_oid ~= status_branch.oid
@@ -529,6 +550,20 @@ function Repo:_create_refresh_ctx()
       or prev.config_fp ~= config_fp
     then
       return false
+    end
+    -- Also compare upstream / pushRemote ref OIDs directly (guards against low-res mtime FS rewrites)
+    if status_branch.upstream then
+      local up_oid = fs_fast.read_ref_oid(self.git_dir, "refs/remotes/" .. status_branch.upstream)
+        or fs_fast.read_ref_oid(self.git_dir, "refs/heads/" .. status_branch.upstream)
+      if up_oid ~= prev.upstream_oid then
+        return false
+      end
+    end
+    if prev.push_remote_ref then
+      local pr_oid = fs_fast.read_ref_oid(self.git_dir, "refs/remotes/" .. prev.push_remote_ref)
+      if pr_oid ~= prev.push_remote_oid then
+        return false
+      end
     end
     return true
   end
@@ -620,8 +655,13 @@ function Repo:tasks(filter, state, ctx)
       added[name] = true
       table.insert(tasks, function()
         local start = vim.uv.now()
-        fn(state, filter, ctx)
-        logger.debug(("[REPO]: Refreshed %s in %d ms"):format(name, vim.uv.now() - start))
+        local ok, err = pcall(fn, state, filter, ctx)
+        if not ok then
+          ctx.had_error = true
+          logger.error(("[REPO]: Failed refreshing %s: %s"):format(name, tostring(err)))
+        else
+          logger.debug(("[REPO]: Refreshed %s in %d ms"):format(name, vim.uv.now() - start))
+        end
       end)
     end
   end
@@ -630,8 +670,13 @@ function Repo:tasks(filter, state, ctx)
     if not added[name] then
       table.insert(tasks, function()
         local start = vim.uv.now()
-        fn(state, filter, ctx)
-        logger.debug(("[REPO]: Refreshed %s in %d ms"):format(name, vim.uv.now() - start))
+        local ok, err = pcall(fn, state, filter, ctx)
+        if not ok then
+          ctx.had_error = true
+          logger.error(("[REPO]: Failed refreshing %s: %s"):format(name, tostring(err)))
+        else
+          logger.debug(("[REPO]: Refreshed %s in %d ms"):format(name, vim.uv.now() - start))
+        end
       end)
     end
   end
@@ -715,24 +760,49 @@ function Repo:refresh(opts)
     end
 
     logger.debug("[REPO]: (" .. start .. ") Refreshes complete in " .. timestamp() - start .. " ms")
+    if ctx.status_failed then
+      -- Preserve last known good state and invalidate metadata cache on failed `git status`
+      self._meta_cache = nil
+      self.tmp_state[start] = nil
+      self:run_callbacks(start)
+      return
+    end
+
     self:set_state(start)
 
-    local snap_branch = ctx._status_branch
-    self._meta_cache = {
-      refs_fp = ctx.refs_fp,
-      stash_fp = ctx.stash_fp,
-      config_fp = ctx.config_fp,
-      local_config = ctx._local_config,
-      head_oid = snap_branch and snap_branch.oid or next_state.head.oid,
-      head_branch = snap_branch and snap_branch.head or next_state.head.branch,
-      upstream_ref = snap_branch and snap_branch.upstream or next_state.upstream.ref,
-      ab = snap_branch and snap_branch.ab or nil,
-      recent_count = config.values.status.recent_commit_count,
-      recent_order = neogit_state.get({ "NeogitMarginPopup", "-order" }, config.values.commit_order),
-      recent_shortstat = neogit_state.get({ "margin", "shortstat" }, false),
-      recent_date_fmt = config.values.log_date_format,
-      timestamp_ms = vim.uv.now(),
-    }
+    if ctx.had_error then
+      -- Partial sub-task failure: publish completed updates, but do not cache metadata so next refresh retries
+      self._meta_cache = nil
+    else
+      local snap_branch = ctx._status_branch
+      local up_ref = snap_branch and snap_branch.upstream or next_state.upstream.ref
+      local up_oid = up_ref
+          and (fs_fast.read_ref_oid(self.git_dir, "refs/remotes/" .. up_ref) or fs_fast.read_ref_oid(self.git_dir, "refs/heads/" .. up_ref))
+        or nil
+      local pr_ref = next_state.pushRemote and next_state.pushRemote.ref or nil
+      local pr_oid = pr_ref and fs_fast.read_ref_oid(self.git_dir, "refs/remotes/" .. pr_ref) or nil
+
+      self._meta_cache = {
+        refs_fp = ctx.refs_fp,
+        stash_fp = ctx.stash_fp,
+        config_fp = ctx.config_fp,
+        has_external_config = ctx.has_external_config == true,
+        local_config = not ctx.has_external_config and ctx._local_config or nil,
+        head_oid = snap_branch and snap_branch.oid or next_state.head.oid,
+        head_branch = snap_branch and snap_branch.head or next_state.head.branch,
+        upstream_ref = up_ref,
+        upstream_oid = up_oid,
+        push_remote_ref = pr_ref,
+        push_remote_oid = pr_oid,
+        ab = snap_branch and snap_branch.ab or nil,
+        recent_count = config.values.status.recent_commit_count,
+        recent_order = neogit_state.get({ "NeogitMarginPopup", "-order" }, config.values.commit_order),
+        recent_shortstat = neogit_state.get({ "margin", "shortstat" }, false),
+        recent_date_fmt = config.values.log_date_format,
+        -- Preserve previous recent-fetch timestamp when recent commits were reused so 30s TTL isn't stretched indefinitely
+        timestamp_ms = (ctx._recent_reused and ctx.prev_cache and ctx.prev_cache.timestamp_ms) or vim.uv.now(),
+      }
+    end
 
     self:run_callbacks(start)
   end)

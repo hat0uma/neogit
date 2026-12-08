@@ -100,7 +100,11 @@ local function update_status(state, filter, ctx)
 
   local entries
   if ctx and ctx.get_status_snapshot then
-    entries = ctx.get_status_snapshot().entries
+    local snap = ctx.get_status_snapshot()
+    if not snap then
+      return
+    end
+    entries = snap.entries
   else
     local result = git.cli.status.null_separated.porcelain(2).call { hidden = true, remove_ansi = false }
     result = vim.split(result.stdout[1] or "", "\n")

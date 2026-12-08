@@ -50,8 +50,16 @@ function M:submodules()
     info = {}
     submodule_info_per_root[self.root] = info
   end
-  if info.submodules == nil then
+  local st = vim.uv.fs_stat(self.root .. "/.gitmodules")
+  local fp = st and string.format("%d:%d:%d", st.mtime.sec, st.mtime.nsec or 0, st.size) or ""
+  if fp == "" then
+    info.submodules = {}
+    info.gitmodules_fp = ""
+    return info.submodules
+  end
+  if info.submodules == nil or info.gitmodules_fp ~= fp then
     info.submodules = git.submodule.list()
+    info.gitmodules_fp = fp
   end
   return info.submodules
 end

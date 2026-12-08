@@ -73,17 +73,15 @@ function M.list()
       return { unpack(cached.remotes) }
     end
 
-    if not vim.uv.fs_stat(git_dir .. "/remotes") and not vim.uv.fs_stat(git_dir .. "/branches") then
-      local lcfg = fs_fast.read_local_config(git_dir)
-      if lcfg and lcfg.remotes then
-        remote_list_cache[git_dir] = { cfg_fp = cfg_fp, remotes = lcfg.remotes }
-        return { unpack(lcfg.remotes) }
-      end
+    local lcfg = fs_fast.read_local_config(git_dir)
+    if lcfg and lcfg.remotes then
+      remote_list_cache[git_dir] = { cfg_fp = cfg_fp, remotes = lcfg.remotes }
+      return { unpack(lcfg.remotes) }
     end
 
-    local remotes = git.cli.remote.call({ hidden = true }).stdout
-    remote_list_cache[git_dir] = { cfg_fp = cfg_fp, remotes = remotes }
-    return { unpack(remotes) }
+    -- Includes / worktreeConfig / legacy .git/remotes or .git/branches present: query git directly without stale caching
+    remote_list_cache[git_dir] = nil
+    return git.cli.remote.call({ hidden = true }).stdout
   end
 
   return git.cli.remote.call({ hidden = true }).stdout
