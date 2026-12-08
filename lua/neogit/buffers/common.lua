@@ -119,19 +119,131 @@ M.List = Component.new(function(props)
   return container.tag("List")(children)
 end)
 
+local DOT_CHARS = { [""] = true, [""] = true, [""] = true, [""] = true, ["•"] = true }
+local GRAPH_HL = setmetatable({}, {
+  __index = function(t, color)
+    local hl = "NeogitGraph" .. tostring(color)
+    t[color] = hl
+    return hl
+  end,
+})
+
+local SPACES = setmetatable({}, {
+  __index = function(t, n)
+    local s = (" "):rep(n)
+    t[n] = s
+    return s
+  end,
+})
+
+local FAST_LINE_OPTS = { foldable = false, folded = false }
+
+---Pre-bake a graph into a single string + relative highlight spans `{ col_start, col_end, hl_group }`.
+---@param graph table|string
+---@param base_col integer
+---@param remove_dots boolean
+---@return string, table[]
+local function bake_graph(graph, base_col, remove_dots)
+  if type(graph) == "table" then
+    local parts = {}
+    local spans = {}
+    local col = base_col
+    local n_parts = 0
+    local n_spans = 0
+    local cur_hl = nil
+    local cur_start = base_col
+
+    for i = 1, #graph do
+      local g = graph[i]
+      local ch = g.text
+      if remove_dots and DOT_CHARS[ch] then
+        ch = ""
+      end
+      n_parts = n_parts + 1
+      parts[n_parts] = ch
+      local hl = GRAPH_HL[g.color]
+      local next_col = col + #ch
+      if hl == cur_hl then
+        spans[n_spans][2] = next_col
+      else
+        n_spans = n_spans + 1
+        spans[n_spans] = { col, next_col, hl }
+        cur_hl = hl
+        cur_start = col
+      end
+      col = next_col
+    end
+
+    local _ = cur_start
+    return table.concat(parts), spans
+  else
+    local s = tostring(graph or "")
+    if s == "" then
+      return "", {}
+    end
+    return s, { { base_col, base_col + #s, "Include" } }
+  end
+end
+
+local function append_spans(base_spans, extra1, extra2, extra3)
+  local n = #base_spans
+  local out = {}
+  for i = 1, n do
+    out[i] = base_spans[i]
+  end
+  if extra1 then
+    n = n + 1
+    out[n] = extra1
+  end
+  if extra2 then
+    n = n + 1
+    out[n] = extra2
+  end
+  if extra3 then
+    n = n + 1
+    out[n] = extra3
+  end
+  return out
+end
 ---@return Component[]
 local function build_graph(graph, opts)
-  opts = opts or { remove_dots = false }
+  local remove_dots = opts and opts.remove_dots
 
   if type(graph) == "table" then
-    return util.map(graph, function(g)
+    local out = {}
+    local n = 0
+    local cur_color = nil
+    local cur_parts = nil
+
+    for i = 1, #graph do
+      local g = graph[i]
       local char = g.text
-      if opts.remove_dots and vim.tbl_contains({ "", "", "", "", "•" }, char) then
+      if remove_dots and DOT_CHARS[char] then
         char = ""
       end
+      local color = g.color
+      if color == cur_color and cur_parts then
+        cur_parts[#cur_parts + 1] = char
+      else
+        if cur_parts then
+          n = n + 1
+          out[n] = text(#cur_parts == 1 and cur_parts[1] or table.concat(cur_parts), {
+            highlight = GRAPH_HL[cur_color],
+          })
+        end
+        cur_color = color
+        cur_parts = { char }
+      end
+    end
 
-      return text(char, { highlight = string.format("NeogitGraph%s", g.color) })
-    end)
+    if cur_parts then
+      n = n + 1
+      out[n] = text(#cur_parts == 1 and cur_parts[1] or table.concat(cur_parts), {
+        highlight = GRAPH_HL[cur_color],
+      })
+    end
+
+    return out
   else
     return { text(graph, { highlight = "Include" }) }
   end
@@ -160,135 +272,228 @@ local highlight_for_signature = {
 ---@param remotes string[]
 ---@param args table
 M.CommitEntry = Component.new(function(commit, remotes, args)
-  local ref = {}
-  local ref_last = {}
   local info = { head = nil, locals = {}, remotes = {}, tags = {} }
+  local abbrev = commit.abbreviated_commit or ""
+  local abbrev_len = #abbrev
+
+  local header_parts = { abbrev, " " }
+  local header_spans = {
+    {
+      0,
+      abbrev_len,
+      commit.verification_flag and highlight_for_signature[commit.verification_flag] or "NeogitObjectId",
+    },
+  }
+  local hcol = abbrev_len + 1
+  local hp_n = 2
+  local hs_n = 1
+
+  if args.graph then
+    local g_text, g_spans = bake_graph(commit.graph, hcol, false)
+    if g_text ~= "" then
+      hp_n = hp_n + 1
+      header_parts[hp_n] = g_text
+      hcol = hcol + #g_text
+      for i = 1, #g_spans do
+        hs_n = hs_n + 1
+        header_spans[hs_n] = g_spans[i]
+      end
+    end
+  end
+
+  hp_n = hp_n + 1
+  header_parts[hp_n] = " "
+  hcol = hcol + 1
 
   -- Parse out ref names
   if args.decorate and commit.ref_name ~= "" then
     info = git.log.branch_info(commit.ref_name, remotes)
 
+    local ref_last_parts
+    local ref_last_hls
+
     -- Render local only branches first
     for name, _ in pairs(info.locals) do
       if name:match("^refs/") then
-        table.insert(ref_last, text(name, { highlight = "NeogitGraphGray" }))
-        table.insert(ref_last, text(" "))
+        ref_last_parts = ref_last_parts or {}
+        ref_last_hls = ref_last_hls or {}
+        ref_last_parts[#ref_last_parts + 1] = name
+        ref_last_hls[#ref_last_hls + 1] = "NeogitGraphGray"
       elseif info.remotes[name] == nil then
         local branch_highlight = info.head == name and "NeogitBranchHead" or "NeogitBranch"
-        table.insert(ref, text(name, { highlight = branch_highlight }))
-        table.insert(ref, text(" "))
+        hp_n = hp_n + 1
+        header_parts[hp_n] = name
+        hs_n = hs_n + 1
+        header_spans[hs_n] = { hcol, hcol + #name, branch_highlight }
+        hcol = hcol + #name
+        hp_n = hp_n + 1
+        header_parts[hp_n] = " "
+        hcol = hcol + 1
       end
     end
 
     -- Render tracked (local+remote) branches next
-    for name, remotes in pairs(info.remotes) do
-      if #remotes == 1 then
-        table.insert(ref, text(remotes[1] .. "/", { highlight = "NeogitRemote" }))
-      end
-      if #remotes > 1 then
-        table.insert(ref, text("{" .. table.concat(remotes, ",") .. "}/", { highlight = "NeogitRemote" }))
+    for name, rlist in pairs(info.remotes) do
+      if #rlist == 1 then
+        local rtxt = rlist[1] .. "/"
+        hp_n = hp_n + 1
+        header_parts[hp_n] = rtxt
+        hs_n = hs_n + 1
+        header_spans[hs_n] = { hcol, hcol + #rtxt, "NeogitRemote" }
+        hcol = hcol + #rtxt
+      elseif #rlist > 1 then
+        local rtxt = "{" .. table.concat(rlist, ",") .. "}/"
+        hp_n = hp_n + 1
+        header_parts[hp_n] = rtxt
+        hs_n = hs_n + 1
+        header_spans[hs_n] = { hcol, hcol + #rtxt, "NeogitRemote" }
+        hcol = hcol + #rtxt
       end
       local branch_highlight = info.head == name and "NeogitBranchHead" or "NeogitBranch"
       local locally = info.locals[name] ~= nil
-      table.insert(ref, text(name, { highlight = locally and branch_highlight or "NeogitRemote" }))
-      table.insert(ref, text(" "))
+      hp_n = hp_n + 1
+      header_parts[hp_n] = name
+      hs_n = hs_n + 1
+      header_spans[hs_n] = { hcol, hcol + #name, locally and branch_highlight or "NeogitRemote" }
+      hcol = hcol + #name
+      hp_n = hp_n + 1
+      header_parts[hp_n] = " "
+      hcol = hcol + 1
     end
 
     -- Render tags
     for _, tag in pairs(info.tags) do
-      table.insert(ref, text(tag, { highlight = "NeogitTagName" }))
-      table.insert(ref, text(" "))
+      hp_n = hp_n + 1
+      header_parts[hp_n] = tag
+      hs_n = hs_n + 1
+      header_spans[hs_n] = { hcol, hcol + #tag, "NeogitTagName" }
+      hcol = hcol + #tag
+      hp_n = hp_n + 1
+      header_parts[hp_n] = " "
+      hcol = hcol + 1
+    end
+
+    if ref_last_parts then
+      for i = 1, #ref_last_parts do
+        local name = ref_last_parts[i]
+        hp_n = hp_n + 1
+        header_parts[hp_n] = name
+        hs_n = hs_n + 1
+        header_spans[hs_n] = { hcol, hcol + #name, ref_last_hls[i] }
+        hcol = hcol + #name
+        hp_n = hp_n + 1
+        header_parts[hp_n] = " "
+        hcol = hcol + 1
+      end
     end
   end
 
-  if commit.rel_date:match(" years?,") then
-    commit.rel_date, _ = commit.rel_date:gsub(" years?,", "y")
-    commit.rel_date = commit.rel_date .. " "
-  elseif commit.rel_date:match("^%d ") then
-    commit.rel_date = " " .. commit.rel_date
+  local subject = commit.subject or ""
+  hp_n = hp_n + 1
+  header_parts[hp_n] = subject
+
+  local rel_date = commit.rel_date or ""
+  if rel_date:match(" years?,") then
+    rel_date = rel_date:gsub(" years?,", "y") .. " "
+  elseif rel_date:match("^%d ") then
+    rel_date = " " .. rel_date
   end
 
-  local details
+  local date = (config.values.log_date_format == nil and rel_date or commit.log_date)
+  local author_name = commit.author_name or ""
+
+  local all_lines = {
+    {
+      table.concat(header_parts),
+      header_spans,
+      {
+        { " ", "Constant" },
+        {
+          util.str_clamp(author_name, 30 - (#date > 10 and #date or 10)),
+          "NeogitGraphAuthor",
+        },
+        { util.str_min_width(date, 10), "Special" },
+      },
+    },
+  }
+
   if args.details then
-    local graph = args.graph and build_graph(commit.graph, { remove_dots = true }) or { text("") }
-    details = col.padding_left(#commit.abbreviated_commit + 1) {
-      row(util.merge(graph, {
-        text(" "),
-        text("Author:     ", { highlight = "NeogitSubtleText" }),
-        text(commit.author_name, { highlight = "NeogitGraphAuthor" }),
-        text(" <"),
-        text(commit.author_email),
-        text(">"),
-      })),
-      row(util.merge(graph, {
-        text(" "),
-        text("AuthorDate: ", { highlight = "NeogitSubtleText" }),
-        text(commit.author_date),
-      })),
-      row(util.merge(graph, {
-        text(" "),
-        text("Commit:     ", { highlight = "NeogitSubtleText" }),
-        text(commit.committer_name),
-        text(" <"),
-        text(commit.committer_email),
-        text(">"),
-      })),
-      row(util.merge(graph, {
-        text(" "),
-        text("CommitDate: ", { highlight = "NeogitSubtleText" }),
-        text(commit.committer_date),
-      })),
-      row(graph),
-      col(
-        flat_map({ commit.subject, commit.body }, function(line)
-          local lines = vim.split(line, "\\n")
+    local pad_len = abbrev_len + 1
+    local pad = SPACES[pad_len]
+    local g_text, g_spans
+    if args.graph then
+      g_text, g_spans = bake_graph(commit.graph, pad_len, true)
+    else
+      g_text, g_spans = "", {}
+    end
 
-          -- TODO: More correctly handle newlines/wrapping in messages
-          -- lines = util.flat_map(lines, function(line)
-          --   return util.str_wrap(line, vim.o.columns * 0.6)
-          -- end)
+    local prefix = pad .. g_text
+    local after_g = #prefix
+    local author_email = commit.author_email or ""
+    local committer_name = commit.committer_name or ""
+    local committer_email = commit.committer_email or ""
 
-          lines = map(lines, function(l)
-            return row(util.merge(graph, { text(" "), text(l) }))
-          end)
-
-          if #lines > 2 then
-            return util.merge({ row(graph) }, lines, { row(graph) })
-          elseif #lines > 1 then
-            return util.merge({ row(graph) }, lines)
-          else
-            return lines
-          end
-        end),
-        { highlight = "NeogitCommitViewDescription" }
+    all_lines[2] = {
+      prefix .. " Author:     " .. author_name .. " <" .. author_email .. ">",
+      append_spans(
+        g_spans,
+        { after_g + 1, after_g + 13, "NeogitSubtleText" },
+        { after_g + 13, after_g + 13 + #author_name, "NeogitGraphAuthor" }
       ),
     }
+    all_lines[3] = {
+      prefix .. " AuthorDate: " .. (commit.author_date or ""),
+      append_spans(g_spans, { after_g + 1, after_g + 13, "NeogitSubtleText" }),
+    }
+    all_lines[4] = {
+      prefix .. " Commit:     " .. committer_name .. " <" .. committer_email .. ">",
+      append_spans(g_spans, { after_g + 1, after_g + 13, "NeogitSubtleText" }),
+    }
+    all_lines[5] = {
+      prefix .. " CommitDate: " .. (commit.committer_date or ""),
+      append_spans(g_spans, { after_g + 1, after_g + 13, "NeogitSubtleText" }),
+    }
+    all_lines[6] = { prefix, g_spans }
+
+    local dn = 6
+    for s_idx = 1, 2 do
+      local src = (s_idx == 1 and subject or commit.body) or ""
+      if not src:find("\\n", 1, true) then
+        local full = prefix .. " " .. src
+        dn = dn + 1
+        all_lines[dn] = {
+          full,
+          append_spans(g_spans, { after_g, #full, "NeogitCommitViewDescription" }),
+        }
+      else
+        local lines = vim.split(src, "\\n")
+        local lcount = #lines
+        if lcount > 1 then
+          dn = dn + 1
+          all_lines[dn] = { prefix, g_spans }
+        end
+        for i = 1, lcount do
+          local full = prefix .. " " .. lines[i]
+          dn = dn + 1
+          all_lines[dn] = {
+            full,
+            append_spans(g_spans, { after_g, #full, "NeogitCommitViewDescription" }),
+          }
+        end
+        if lcount > 2 then
+          dn = dn + 1
+          all_lines[dn] = { prefix, g_spans }
+        end
+      end
+    end
   end
 
-  local date = (config.values.log_date_format == nil and commit.rel_date or commit.log_date)
-  local graph = args.graph and build_graph(commit.graph) or { text("") }
-
   return col.tag("commit")({
-    row(
-      util.merge({
-        text(commit.abbreviated_commit, {
-          highlight = commit.verification_flag and highlight_for_signature[commit.verification_flag]
-            or "NeogitObjectId",
-        }),
-        text(" "),
-      }, graph, { text(" ") }, ref, ref_last, { text(commit.subject) }),
-      {
-        virtual_text = {
-          { " ", "Constant" },
-          {
-            util.str_clamp(commit.author_name, 30 - (#date > 10 and #date or 10)),
-            "NeogitGraphAuthor",
-          },
-          { util.str_min_width(date, 10), "Special" },
-        },
-      }
-    ),
-    details,
+    {
+      tag = "fast_lines",
+      lines = all_lines,
+      options = FAST_LINE_OPTS,
+    },
   }, {
     item = commit,
     oid = commit.oid,
@@ -299,7 +504,15 @@ M.CommitEntry = Component.new(function(commit, remotes, args)
 end)
 
 M.CommitGraph = Component.new(function(commit, padding)
-  return col.tag("graph").padding_left(padding) { row(build_graph(commit.graph)) }
+  local pad = SPACES[padding or 0]
+  local g_text, g_spans = bake_graph(commit.graph, #pad, false)
+  return col.tag("graph") {
+    {
+      tag = "fast_lines",
+      lines = { { pad .. g_text, g_spans } },
+      options = FAST_LINE_OPTS,
+    },
+  }
 end)
 
 M.Grid = Component.new(function(props)

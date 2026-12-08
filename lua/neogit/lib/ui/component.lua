@@ -5,6 +5,14 @@ local default_component_options = {
   folded = false,
 }
 
+local SPACES = setmetatable({}, {
+  __index = function(t, n)
+    local s = (" "):rep(n)
+    t[n] = s
+    return s
+  end,
+})
+
 ---@class ComponentPosition
 ---@field row_start integer
 ---@field row_end integer
@@ -60,11 +68,22 @@ end
 
 function Component:get_padding_left(recurse)
   local padding_left = self.options.padding_left or 0
-  local padding_left_text = type(padding_left) == "string" and padding_left or (" "):rep(padding_left)
+  local padding_left_text = type(padding_left) == "string" and padding_left
+    or (padding_left == 0 and "" or SPACES[padding_left])
   if recurse == false then
     return padding_left_text
   end
-  return padding_left_text .. (self.parent and self.parent:get_padding_left() or "")
+  local parent = self.parent
+  if not parent then
+    return padding_left_text
+  end
+  local p_pad = parent:get_padding_left()
+  if padding_left_text == "" then
+    return p_pad
+  elseif p_pad == "" then
+    return padding_left_text
+  end
+  return padding_left_text .. p_pad
 end
 
 function Component:get_width()
@@ -157,6 +176,8 @@ function Component:close_all_folds(ui)
   end
 end
 
+local COMPONENT_MT = { __index = Component }
+
 ---@param f fun(...): table
 ---@return Component
 function Component.new(f)
@@ -166,12 +187,22 @@ function Component.new(f)
     __call = function(tbl, ...)
       local this = f(...)
 
-      local options = vim.tbl_extend("force", default_component_options, tbl, this.options or {})
+      local options = {
+        foldable = false,
+        folded = false,
+      }
+      for k, v in pairs(tbl) do
+        options[k] = v
+      end
+      local this_opts = this.options
+      if this_opts then
+        for k, v in pairs(this_opts) do
+          options[k] = v
+        end
+      end
       this.options = options
 
-      setmetatable(this, { __index = Component })
-
-      return this
+      return setmetatable(this, COMPONENT_MT)
     end,
     __index = function(tbl, name)
       local value = rawget(Component, name)

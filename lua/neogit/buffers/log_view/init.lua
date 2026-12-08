@@ -47,11 +47,14 @@ function M.new(commits, internal_args, files, fetch_func, header, remotes)
 end
 
 function M:commit_count()
-  return #util.filter_map(self.commits, function(commit)
-    if commit.oid then
-      return 1
+  local count = 0
+  local commits = self.commits
+  for i = 1, #commits do
+    if commits[i].oid then
+      count = count + 1
     end
-  end)
+  end
+  return count
 end
 
 function M:close()

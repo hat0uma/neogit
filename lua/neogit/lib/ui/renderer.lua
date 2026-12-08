@@ -1,6 +1,25 @@
 ---@source component.lua
 
 local strdisplaywidth = vim.fn.strdisplaywidth
+local concat = table.concat
+
+local SPACES = setmetatable({}, {
+  __index = function(t, n)
+    local s = (" "):rep(n)
+    t[n] = s
+    return s
+  end,
+})
+
+local function pad_str(p)
+  if not p or p == 0 then
+    return ""
+  end
+  if type(p) == "string" then
+    return p
+  end
+  return SPACES[p]
+end
 
 ---@class RendererIndex
 ---@field index table
@@ -104,6 +123,7 @@ function Renderer:new(layout, buffer)
     buffer = {
       line = {},
       highlight = {},
+      fast_highlight = {},
       line_highlight = {},
       diff_highlight = {},
       ansi_highlight = {},
@@ -162,23 +182,33 @@ function Renderer:_render(parent, children, column)
     local col_end
     local highlights = {}
     local text = {}
+    local row_pad = self.flags.in_nested_row and "" or parent:get_padding_left()
+    local row_hl = parent:get_highlight()
 
-    for index, child in ipairs(children) do
+    for index = 1, #children do
+      local child = children[index]
       self:_build_child(child, parent, index)
-      col_start = self:_render_child_in_row(child, index, col_start, col_end, highlights, text)
+      col_start = self:_render_child_in_row(child, index, col_start, col_end, highlights, text, row_pad, row_hl)
     end
 
     if self.flags.in_nested_row then
-      return { text = table.concat(text), highlights = highlights }
+      return { text = concat(text), highlights = highlights }
     end
 
-    table.insert(self.buffer.line, table.concat(text))
+    local buf_lines = self.buffer.line
+    local line_idx = #buf_lines
+    buf_lines[line_idx + 1] = concat(text)
 
-    for _, h in ipairs(highlights) do
-      table.insert(self.buffer.highlight, { #self.buffer.line - 1, h.from, h.to, h.name })
+    local buf_hl = self.buffer.highlight
+    local hl_n = #buf_hl
+    for i = 1, #highlights do
+      local h = highlights[i]
+      hl_n = hl_n + 1
+      buf_hl[hl_n] = { line_idx, h.from, h.to, h.name }
     end
   else
-    for index, child in ipairs(children) do
+    for index = 1, #children do
+      local child = children[index]
       self:_build_child(child, parent, index)
       self:_render_child(child)
     end
@@ -187,7 +217,11 @@ end
 
 ---@param child Component
 function Renderer:_render_child(child)
-  if child.tag == "text" then
+  if child.tag == "fast_lines" then
+    self:_render_fast_lines(child)
+    child.position.row_end = #self.buffer.line
+    return
+  elseif child.tag == "text" then
     self:_render_text(child)
   elseif child.tag == "col" then
     self:_render_col(child)
@@ -261,6 +295,49 @@ function Renderer:_render_col(child)
   self:_render(child, child.children, 0)
 end
 
+---@param child table
+function Renderer:_render_fast_lines(child)
+  local lines = child.lines
+  local buf_lines = self.buffer.line
+  local fast_hl = self.buffer.fast_highlight
+  local extmarks = self.buffer.extmark
+  local idx_map = self.index.index
+  local ns = self.namespace
+  local line_n = #buf_lines
+  local ext_n = #extmarks
+
+  for i = 1, #lines do
+    local spec = lines[i]
+    local line_idx = line_n
+    line_n = line_n + 1
+    buf_lines[line_n] = spec[1]
+    local bucket = idx_map[line_n]
+    if not bucket then
+      idx_map[line_n] = { child }
+    else
+      bucket[#bucket + 1] = child
+    end
+    local hls = spec[2]
+    if hls and #hls > 0 then
+      fast_hl[line_idx] = hls
+    end
+    local vt = spec[3]
+    if vt then
+      ext_n = ext_n + 1
+      extmarks[ext_n] = {
+        ns,
+        line_idx,
+        0,
+        {
+          hl_mode = "combine",
+          virt_text = vt,
+          virt_text_pos = "right_align",
+        },
+      }
+    end
+  end
+end
+
 ---@param child Component
 function Renderer:_render_text(child)
   local highlight = child:get_highlight()
@@ -288,9 +365,11 @@ end
 ---@param col_end integer|nil
 ---@param highlights RendererHighlight[]
 ---@param text string[]
-function Renderer:_render_child_in_row(child, i, col_start, col_end, highlights, text)
+---@param row_pad string
+---@param row_hl string|nil
+function Renderer:_render_child_in_row(child, i, col_start, col_end, highlights, text, row_pad, row_hl)
   if child.tag == "text" then
-    return self:_render_in_row_text(child, i, col_start, highlights, text)
+    return self:_render_in_row_text(child, i, col_start, highlights, text, row_pad, row_hl)
   elseif child.tag == "row" then
     return self:_render_in_row_row(child, highlights, text, col_start, col_end)
   else
@@ -303,26 +382,60 @@ end
 ---@param col_start integer
 ---@param highlights RendererHighlight[]
 ---@param text string[]
-function Renderer:_render_in_row_text(child, index, col_start, highlights, text)
-  local padding_left = self.flags.in_nested_row and "" or child:get_padding_left(index == 1)
-  table.insert(text, 1, padding_left)
+---@param row_pad string
+---@param row_hl string|nil
+function Renderer:_render_in_row_text(child, index, col_start, highlights, text, row_pad, row_hl)
+  local opts = child.options
+  local own_pad = pad_str(opts.padding_left)
+  local padding_left
+  if self.flags.in_nested_row then
+    padding_left = ""
+  elseif index == 1 then
+    if own_pad == "" then
+      padding_left = row_pad
+    elseif row_pad == "" then
+      padding_left = own_pad
+    else
+      padding_left = own_pad .. row_pad
+    end
+  else
+    padding_left = own_pad
+  end
 
-  col_start = col_start + #padding_left
-  local col_end = col_start + child:get_width()
+  if padding_left ~= "" then
+    if index == 1 then
+      text[#text + 1] = padding_left
+    else
+      table.insert(text, 1, padding_left)
+    end
+    col_start = col_start + #padding_left
+  end
+
+  local val = child.value
+  local val_str = type(val) == "string" and val or tostring(val)
+  local val_len = #val_str
+  local align_right = opts.align_right
+  local col_end = col_start + (align_right or val_len)
 
   child.position.col_start = col_start
   child.position.col_end = col_end - 1
 
-  if child.options.align_right then
-    table.insert(text, child.value)
-    table.insert(text, (" "):rep(child.options.align_right - #child.value))
-  else
-    table.insert(text, child.value)
+  text[#text + 1] = val_str
+  if align_right then
+    local diff = align_right - val_len
+    if diff > 0 then
+      text[#text + 1] = SPACES[diff]
+    end
   end
 
-  local highlight = child:get_highlight()
+  local highlight = opts.highlight or row_hl
   if highlight then
-    table.insert(highlights, { from = col_start, to = col_end, name = highlight })
+    local prev = highlights[#highlights]
+    if prev and prev.name == highlight and prev.to == col_start then
+      prev.to = col_end
+    else
+      highlights[#highlights + 1] = { from = col_start, to = col_end, name = highlight }
+    end
   end
 
   self.index:add(child)

@@ -131,15 +131,123 @@ function Buffer:insert_line(line)
   api.nvim_buf_set_lines(self.handle, line_nr, line_nr, false, { line })
 end
 
-function Buffer:set_highlights(highlights)
-  for _, highlight in ipairs(highlights) do
-    self:add_highlight(unpack(highlight))
+function Buffer:_paint_lazy_highlights(topline, botline)
+  local by_line = self._lazy_highlights
+  local fast_by_line = self._lazy_fast_highlights
+  if not by_line and not fast_by_line then
+    return
+  end
+  local handle = self.handle
+  local default_ns = self.namespaces.default
+  local add_hl = api.nvim_buf_add_highlight
+  if by_line then
+    for lnum = topline, botline do
+      local list = by_line[lnum]
+      if list then
+        by_line[lnum] = nil
+        for i = 1, #list do
+          local h = list[i]
+          local ns_id = h[5] and self:get_namespace_id(h[5]) or default_ns
+          if ns_id then
+            add_hl(handle, ns_id, h[4], lnum, h[2], h[3])
+          end
+        end
+      end
+    end
+  end
+  if fast_by_line and default_ns then
+    for lnum = topline, botline do
+      local spans = fast_by_line[lnum]
+      if spans then
+        fast_by_line[lnum] = nil
+        for i = 1, #spans do
+          local s = spans[i]
+          add_hl(handle, default_ns, s[3], lnum, s[1], s[2])
+        end
+      end
+    end
   end
 end
 
+function Buffer:set_highlights(highlights, fast_hl)
+  local count = #highlights
+  local has_fast = fast_hl and next(fast_hl) ~= nil
+
+  if not has_fast and count <= 512 then
+    self._lazy_highlights = nil
+    self._lazy_fast_highlights = nil
+    local handle = self.handle
+    local default_ns = self.namespaces.default
+    local add_hl = api.nvim_buf_add_highlight
+    for i = 1, count do
+      local h = highlights[i]
+      local ns_id = h[5] and self:get_namespace_id(h[5]) or default_ns
+      if ns_id then
+        add_hl(handle, ns_id, h[4], h[1], h[2], h[3])
+      end
+    end
+    return
+  end
+
+  if count <= 512 then
+    self._lazy_highlights = nil
+    local handle = self.handle
+    local default_ns = self.namespaces.default
+    local add_hl = api.nvim_buf_add_highlight
+    for i = 1, count do
+      local h = highlights[i]
+      local ns_id = h[5] and self:get_namespace_id(h[5]) or default_ns
+      if ns_id then
+        add_hl(handle, ns_id, h[4], h[1], h[2], h[3])
+      end
+    end
+  else
+    local by_line = {}
+    for i = 1, count do
+      local h = highlights[i]
+      local lnum = h[1]
+      local bucket = by_line[lnum]
+      if not bucket then
+        bucket = { h }
+        by_line[lnum] = bucket
+      else
+        bucket[#bucket + 1] = h
+      end
+    end
+    self._lazy_highlights = by_line
+  end
+
+  self._lazy_fast_highlights = has_fast and fast_hl or nil
+
+  if not self._lazy_hl_provider_registered then
+    self._lazy_hl_provider_registered = true
+    local ns = self:create_namespace("LazyHighlightTrigger")
+    self._lazy_hl_ns = ns
+    api.nvim_set_decoration_provider(ns, {
+      on_win = function(_, _, bufnr, topline, botline)
+        if bufnr == self.handle and (self._lazy_highlights or self._lazy_fast_highlights) then
+          self:_paint_lazy_highlights(topline, botline)
+        end
+        return false
+      end,
+    })
+  end
+
+  local top = 0
+  local bot = 100
+  if self.win_handle and api.nvim_win_is_valid(self.win_handle) then
+    top = math.max(0, fn.line("w0", self.win_handle) - 1)
+    bot = math.max(top + 60, fn.line("w$", self.win_handle))
+  end
+  self:_paint_lazy_highlights(top, bot)
+end
+
 function Buffer:set_extmarks(extmarks)
-  for _, ext in ipairs(extmarks) do
-    self:set_extmark(unpack(ext))
+  local handle = self.handle
+  local set_extmark = api.nvim_buf_set_extmark
+  for i = 1, #extmarks do
+    local ext = extmarks[i]
+    set_extmark(handle, ext[1], ext[2], ext[3], ext[4])
   end
 end
 
@@ -148,8 +256,23 @@ function Buffer:set_line_highlights(highlights)
     return
   end
 
-  for _, hl in ipairs(highlights) do
-    self:add_line_highlight(unpack(hl))
+  local handle = self.handle
+  local default_ns = self.namespaces.default
+  local set_extmark = api.nvim_buf_set_extmark
+  for i = 1, #highlights do
+    local hl = highlights[i]
+    local opts = hl[3]
+    local ns_id = (opts and opts.namespace) and self:get_namespace_id(opts.namespace) or default_ns
+    if ns_id then
+      local line = hl[1]
+      set_extmark(handle, ns_id, line, 0, {
+        hl_group = hl[2],
+        end_row = line + 1,
+        end_col = 0,
+        hl_eol = true,
+        priority = (opts and opts.priority) or 190,
+      })
+    end
   end
 end
 
@@ -184,9 +307,34 @@ end
 function Buffer:set_folds(folds)
   self:set_window_option("foldmethod", "manual")
 
-  for _, fold in ipairs(folds) do
-    self:create_fold(unpack(fold))
-    self:set_fold_state(unpack(fold))
+  if #folds == 0 then
+    return
+  end
+
+  local cmds = {}
+  local n = 0
+  local fmt = string.format
+  for i = 1, #folds do
+    local f = folds[i]
+    local first, last, open = f[1], f[2], f[3]
+    n = n + 1
+    cmds[n] = fmt("%d,%dfold", first, last)
+    n = n + 1
+    cmds[n] = fmt("%d,%dfold%s", first, last, open and "open" or "close")
+  end
+
+  if self.win_handle and api.nvim_win_is_valid(self.win_handle) then
+    local script = table.concat(cmds, "\n")
+    local ok = pcall(api.nvim_win_call, self.win_handle, function()
+      api.nvim_exec2(script, {})
+    end)
+    if not ok then
+      for i = 1, #folds do
+        local f = folds[i]
+        pcall(self.create_fold, self, f[1], f[2], f[3])
+        pcall(self.set_fold_state, self, f[1], f[2], f[3])
+      end
+    end
   end
 end
 
@@ -545,6 +693,11 @@ end
 function Buffer:clear_namespace(name)
   assert(name, "Cannot clear namespace without specifying which")
 
+  if name == "default" then
+    self._lazy_highlights = nil
+    self._lazy_fast_highlights = nil
+  end
+
   local ns_id = self:get_namespace_id(name)
   if ns_id then
     api.nvim_buf_clear_namespace(self.handle, ns_id, 0, -1)
@@ -899,6 +1052,14 @@ function Buffer.create(config)
   api.nvim_buf_attach(buffer.handle, false, {
     on_detach = function()
       logger.debug("[BUFFER:" .. buffer.handle .. "] Setting up on_detach callback")
+
+      buffer._lazy_highlights = nil
+      buffer._lazy_fast_highlights = nil
+      if buffer._lazy_hl_ns then
+        pcall(api.nvim_set_decoration_provider, buffer._lazy_hl_ns, {})
+        buffer._lazy_hl_ns = nil
+        buffer._lazy_hl_provider_registered = nil
+      end
 
       if config.on_detach then
         logger.debug("[BUFFER:" .. buffer.handle .. "] Running on_detach")

@@ -716,7 +716,7 @@ function Ui:update()
     self.buf:clear_namespace("NeogitDiffHighlight")
 
     self.buf:set_lines(0, -1, false, renderer.buffer.line)
-    self.buf:set_highlights(renderer.buffer.highlight)
+    self.buf:set_highlights(renderer.buffer.highlight, renderer.buffer.fast_highlight)
     self.buf:set_diff_highlights(renderer.buffer.diff_highlight)
     self.buf:set_extmarks(renderer.buffer.extmark)
     self.buf:set_line_highlights(renderer.buffer.line_highlight)
