@@ -103,6 +103,33 @@ local function open_popup(name)
   end
 end
 
+local INSTANT_POPUPS = {
+  log = true,
+  help = true,
+}
+
+local DIRECT_LOG_ACTIONS = {
+  log_current = true,
+  log_head = true,
+  log_local_branches = true,
+  log_all_branches = true,
+  log_all_references = true,
+  reflog_current = true,
+  reflog_head = true,
+}
+
+local function seed_head_branch(repo)
+  if not repo or not repo.state then
+    return
+  end
+  local fs_fast = require("neogit.lib.git.fs_fast")
+  local branch = fs_fast.read_head_branch(repo.worktree_git_dir)
+  if branch then
+    repo.state.head.branch = branch
+    repo.state.head.detached = (branch == "(detached)")
+  end
+end
+
 local function open_status_buffer(opts)
   local status = require("neogit.buffers.status")
   local config = require("neogit.config")
@@ -110,8 +137,24 @@ local function open_status_buffer(opts)
   -- We need to construct the repo instance manually here since the actual CWD may not be the directory neogit is
   -- going to open into. We will use vim.fn.lcd() in the status buffer constructor, so this will eventually be
   -- correct.
-  local repo = require("neogit.lib.git.repository").instance(opts.cwd)
-  status.new(config.values, repo.worktree_root, opts.cwd):open(opts.kind):dispatch_refresh()
+  local repo = require("neogit.lib.git.repository").instance(opts.cwd, { skip_refresh = true })
+  local sb = status.new(config.values, repo.worktree_root, opts.cwd)
+
+  if sb.buffer and sb.buffer:is_visible() then
+    sb:open(opts.kind):dispatch_refresh()
+  else
+    -- Kick off git refresh BEFORE Buffer.create() so git processes run in the OS
+    -- concurrently with Neovim window/buffer/keymap initialization.
+    local event = require("neogit.lib.event")
+    repo:dispatch_refresh {
+      source = "status",
+      callback = function()
+        sb:redraw()
+        event.send("StatusRefreshed")
+      end,
+    }
+    sb:open(opts.kind)
+  end
 end
 
 ---@alias Popup
@@ -163,7 +206,14 @@ function M.open(opts)
   end
 
   if opts[1] ~= nil then
-    require("neogit.lib.git.repository").instance(opts.cwd)
+    if INSTANT_POPUPS[opts[1]] then
+      local repo = require("neogit.lib.git.repository").instance(opts.cwd, { skip_refresh = true })
+      seed_head_branch(repo)
+      open_popup(opts[1])
+      return
+    end
+
+    require("neogit.lib.git.repository").instance(opts.cwd, { skip_refresh = true })
     local a = require("neogit.lib.async")
     local cb = function()
       open_popup(opts[1])
@@ -204,7 +254,7 @@ function M.action(popup, action, args)
       if ok then
         local fn = actions[action]
         if fn then
-          local action = function()
+          local run_action = function()
             fn {
               close = function() end,
               state = { env = {} },
@@ -217,7 +267,13 @@ function M.action(popup, action, args)
             }
           end
 
-          git.repo:dispatch_refresh { source = "action", callback = action }
+          if popup == "log" and DIRECT_LOG_ACTIONS[action] then
+            local repo = require("neogit.lib.git.repository").instance(nil, { skip_refresh = true })
+            seed_head_branch(repo)
+            run_action()
+          else
+            git.repo:dispatch_refresh { source = "action", callback = run_action }
+          end
         else
           M.notification.error(
             string.format(

@@ -386,7 +386,9 @@ function M:mappings()
               logger.error(("[POPUP] %s failed: %s"):format(key, err))
             end
 
-            Watcher.instance():dispatch_refresh()
+            if self.state.name ~= "NeogitLogPopup" and self.state.name ~= "NeogitHelpPopup" then
+              Watcher.instance():dispatch_refresh()
+            end
           end)
         end
       else

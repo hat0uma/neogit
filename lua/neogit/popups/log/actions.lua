@@ -2,12 +2,19 @@ local M = {}
 
 local git = require("neogit.lib.git")
 local util = require("neogit.lib.util")
-
-local LogViewBuffer = require("neogit.buffers.log_view")
-local ReflogViewBuffer = require("neogit.buffers.reflog_view")
-local FuzzyFinderBuffer = require("neogit.buffers.fuzzy_finder")
-
 local a = require("neogit.lib.async")
+
+local function get_log_view()
+  return require("neogit.buffers.log_view")
+end
+
+local function get_reflog_view()
+  return require("neogit.buffers.reflog_view")
+end
+
+local function get_fuzzy_finder()
+  return require("neogit.buffers.fuzzy_finder")
+end
 
 --- Runs `git log` and parses the commits
 ---@param popup table Contains the argument list
@@ -33,7 +40,7 @@ local function fetch_more_commits(popup, flags)
 end
 
 function M.log_current(popup)
-  LogViewBuffer.new(
+  get_log_view().new(
     commits(popup, {}),
     popup:get_internal_arguments(),
     popup.state.env.files,
@@ -45,7 +52,7 @@ end
 
 function M.log_related(popup)
   local flags = git.branch.related()
-  LogViewBuffer.new(
+  get_log_view().new(
     commits(popup, flags),
     popup:get_internal_arguments(),
     popup.state.env.files,
@@ -57,7 +64,7 @@ end
 
 function M.log_head(popup)
   local flags = { "HEAD" }
-  LogViewBuffer.new(
+  get_log_view().new(
     commits(popup, flags),
     popup:get_internal_arguments(),
     popup.state.env.files,
@@ -69,7 +76,7 @@ end
 
 function M.log_local_branches(popup)
   local flags = { git.branch.is_detached() and "" or "HEAD", "--branches" }
-  LogViewBuffer.new(
+  get_log_view().new(
     commits(popup, flags),
     popup:get_internal_arguments(),
     popup.state.env.files,
@@ -81,10 +88,10 @@ end
 
 function M.log_other(popup)
   local options = util.merge(git.refs.list_branches(), git.refs.heads(), git.refs.list_tags())
-  local branch = FuzzyFinderBuffer.new(options):open_async()
+  local branch = get_fuzzy_finder().new(options):open_async()
   if branch then
     local flags = { branch }
-    LogViewBuffer.new(
+    get_log_view().new(
       commits(popup, flags),
       popup:get_internal_arguments(),
       popup.state.env.files,
@@ -97,7 +104,7 @@ end
 
 function M.log_all_branches(popup)
   local flags = { git.branch.is_detached() and "" or "HEAD", "--branches", "--remotes" }
-  LogViewBuffer.new(
+  get_log_view().new(
     commits(popup, flags),
     popup:get_internal_arguments(),
     popup.state.env.files,
@@ -109,7 +116,7 @@ end
 
 function M.log_all_references(popup)
   local flags = { git.branch.is_detached() and "" or "HEAD", "--all" }
-  LogViewBuffer.new(
+  get_log_view().new(
     commits(popup, flags),
     popup:get_internal_arguments(),
     popup.state.env.files,
@@ -120,7 +127,7 @@ function M.log_all_references(popup)
 end
 
 function M.reflog_current(popup)
-  ReflogViewBuffer.new(
+  get_reflog_view().new(
     git.reflog.list(git.branch.current(), popup:get_arguments()),
     "Reflog for " .. git.branch.current()
   )
@@ -128,13 +135,13 @@ function M.reflog_current(popup)
 end
 
 function M.reflog_head(popup)
-  ReflogViewBuffer.new(git.reflog.list("HEAD", popup:get_arguments()), "Reflog for HEAD"):open()
+  get_reflog_view().new(git.reflog.list("HEAD", popup:get_arguments()), "Reflog for HEAD"):open()
 end
 
 function M.reflog_other(popup)
-  local branch = FuzzyFinderBuffer.new(git.refs.list_local_branches()):open_async()
+  local branch = get_fuzzy_finder().new(git.refs.list_local_branches()):open_async()
   if branch then
-    ReflogViewBuffer.new(git.reflog.list(branch, popup:get_arguments()), "Reflog for " .. branch):open()
+    get_reflog_view().new(git.reflog.list(branch, popup:get_arguments()), "Reflog for " .. branch):open()
   end
 end
 
@@ -149,7 +156,7 @@ function M.limit_to_files()
 
     local eventignore = vim.o.eventignore
     vim.o.eventignore = "WinLeave"
-    local files = FuzzyFinderBuffer.new(git.files.all_tree { with_dir = true }):open_async {
+    local files = get_fuzzy_finder().new(git.files.all_tree { with_dir = true }):open_async {
       allow_multi = true,
       refocus_status = false,
     }

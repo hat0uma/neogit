@@ -32,13 +32,28 @@ local submodule_info_per_root = {}
 ---@return string?
 function M:parent_repo()
   local info = submodule_info_per_root[self.root]
-  return info and info.parent_repo
+  if not info then
+    info = {}
+    submodule_info_per_root[self.root] = info
+  end
+  if info.parent_repo_loaded == nil then
+    info.parent_repo = git.rev_parse.parent_repo()
+    info.parent_repo_loaded = true
+  end
+  return info.parent_repo
 end
 
 ---@return string[]
 function M:submodules()
   local info = submodule_info_per_root[self.root]
-  return info and info.submodules or {}
+  if not info then
+    info = {}
+    submodule_info_per_root[self.root] = info
+  end
+  if info.submodules == nil then
+    info.submodules = git.submodule.list()
+  end
+  return info.submodules
 end
 
 ---@param abs_path string
@@ -64,10 +79,6 @@ function M.register(instance, dir)
   logger.debug("[STATUS] Registering instance for: " .. dir)
 
   instances[dir] = instance
-  submodule_info_per_root[instance.root] = {
-    submodules = git.submodule.list(),
-    parent_repo = git.rev_parse.parent_repo(),
-  }
 end
 
 ---@param dir? string
