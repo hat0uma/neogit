@@ -1,6 +1,7 @@
 local git = require("neogit.lib.git")
 local config = require("neogit.config")
 local util = require("neogit.lib.util")
+local fs_fast = require("neogit.lib.git.fs_fast")
 
 local FuzzyFinderBuffer = require("neogit.buffers.fuzzy_finder")
 
@@ -148,6 +149,34 @@ end
 ---@param branch string
 ---@return boolean
 function M.exists(branch)
+  local git_dir = git.repo and git.repo.git_dir or ""
+  if
+    git_dir ~= ""
+    and type(branch) == "string"
+    and branch ~= ""
+    and not branch:find("..", 1, true)
+    and not branch:find("[@^~:]")
+    and not fs_fast.is_reftable(git_dir)
+  then
+    local full_ref = "refs/heads/" .. branch
+    if fs_fast.read_ref_oid(git_dir, full_ref) ~= nil then
+      return true
+    end
+    -- If loose ref file does not exist (so not a symbolic ref either) and not in packed-refs, branch does not exist
+    if not vim.uv.fs_stat(git_dir .. "/" .. full_ref) then
+      local fd = vim.uv.fs_open(git_dir .. "/packed-refs", "r", 438)
+      if not fd then
+        return false
+      end
+      local st = vim.uv.fs_fstat(fd)
+      local data = st and st.size > 0 and vim.uv.fs_read(fd, st.size, 0) or ""
+      vim.uv.fs_close(fd)
+      if not data:find(" " .. full_ref .. "\n", 1, true) and not data:find(" " .. full_ref .. "\r\n", 1, true) then
+        return false
+      end
+    end
+  end
+
   local result = git.cli["rev-parse"].verify.quiet
     .args(string.format("refs/heads/%s", branch))
     .call { hidden = true, ignore_error = true }

@@ -254,6 +254,14 @@ function Repo:reset()
   self.state.worktree_git_dir = self.worktree_git_dir
   self.state.git_dir = self.git_dir
   self._meta_cache = nil
+  local git_config = package.loaded["neogit.lib.git.config"]
+  if git_config and git_config.invalidate then
+    git_config.invalidate()
+  end
+  local cv = package.loaded["neogit.buffers.commit_view"]
+  if cv and cv.invalidate_cache then
+    cv.invalidate_cache()
+  end
 end
 
 ---@return NeogitPath
