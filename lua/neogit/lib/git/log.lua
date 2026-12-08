@@ -3,6 +3,8 @@ local util = require("neogit.lib.util")
 local config = require("neogit.config")
 local record = require("neogit.lib.record")
 local state = require("neogit.lib.state")
+local a = require("neogit.lib.async")
+local fs_fast = require("neogit.lib.git.fs_fast")
 
 ---@class NeogitGitLog
 local M = {}
@@ -303,12 +305,30 @@ local function set_date_format(options)
   return options
 end
 
+local function parse_ansi_graph_output(stdout, color)
+  local ansi = require("neogit.lib.ansi")
+  local recolor = not color
+  local out = {}
+  local n = 0
+  for i = 1, #stdout do
+    local line = util.trim(stdout[i])
+    if line ~= "" then
+      local parsed = ansi.parse(line, { recolor = recolor })
+      if parsed then
+        n = n + 1
+        out[n] = parsed
+      end
+    end
+  end
+  return out
+end
+
 ---@param options table|nil
 ---@param files? table
 ---@param color? boolean
 ---@return table
 M.graph = util.memoize(function(options, files, color)
-  options = ensure_max(options or {})
+  options = ensure_max(vim.deepcopy(options or {}))
   files = files or {}
 
   local result = git.cli.log
@@ -317,43 +337,163 @@ M.graph = util.memoize(function(options, files, color)
     .files(unpack(files))
     .call({ ignore_error = true, hidden = true, remove_ansi = false }).stdout
 
-  return util.filter_map(result, function(line)
-    return require("neogit.lib.ansi").parse(util.trim(line), { recolor = not color })
-  end)
+  return parse_ansi_graph_output(result, color)
 end)
 
-local function format(show_signature)
-  local fields = {
-    oid = "%H",
-    abbreviated_commit = "%h",
-    tree = "%T",
-    abbreviated_tree = "%t",
-    parent = "%P",
-    abbreviated_parent = "%p",
-    ref_name = "%D",
-    encoding = "%e",
-    subject = "%s",
-    sanitized_subject_line = "%f",
-    body = "%b",
-    commit_notes = "%N",
-    author_name = "%aN",
-    author_email = "%aE",
-    author_date = "%aD",
-    committer_name = "%cN",
-    committer_email = "%cE",
-    committer_date = "%cD",
-    rel_date = "%cr",
-    log_date = "%cd",
-    unix_date = "%ct",
-  }
+-- Ordered positional fields avoid repeating 21 field names per commit in git stdout and
+-- allow linear decoding without regex gmatch over key-value pairs.
+local BASE_FIELD_NAMES = {
+  "oid",
+  "abbreviated_commit",
+  "tree",
+  "abbreviated_tree",
+  "parent",
+  "abbreviated_parent",
+  "ref_name",
+  "encoding",
+  "subject",
+  "sanitized_subject_line",
+  "body",
+  "commit_notes",
+  "author_name",
+  "author_email",
+  "author_date",
+  "committer_name",
+  "committer_email",
+  "committer_date",
+  "rel_date",
+  "log_date",
+  "unix_date",
+}
 
-  if show_signature then
-    fields.signer = "%GS"
-    fields.signer_key = "%GK"
-    fields.verification_flag = "%G?"
+local SIG_FIELD_NAMES = {
+  "oid",
+  "abbreviated_commit",
+  "tree",
+  "abbreviated_tree",
+  "parent",
+  "abbreviated_parent",
+  "ref_name",
+  "encoding",
+  "subject",
+  "sanitized_subject_line",
+  "body",
+  "commit_notes",
+  "author_name",
+  "author_email",
+  "author_date",
+  "committer_name",
+  "committer_email",
+  "committer_date",
+  "rel_date",
+  "log_date",
+  "unix_date",
+  "signer",
+  "signer_key",
+  "verification_flag",
+}
+
+local BASE_FORMAT = table.concat({
+  "%H", "%h", "%T", "%t", "%P", "%p", "%D", "%e", "%s", "%f", "%b", "%N",
+  "%aN", "%aE", "%aD", "%cN", "%cE", "%cD", "%cr", "%cd", "%ct",
+}, "%x1F") .. "%x1E"
+
+local SIG_FORMAT = BASE_FORMAT:sub(1, -5) .. "%x1F%GS%x1F%GK%x1F%G?%x1E"
+
+local function decode_positional_log(res, with_sig)
+  local raw = res.stdout_raw
+  if raw == nil then
+    if not res.stdout or not res.stdout[1] then
+      return {}
+    end
+    raw = table.concat(res.stdout, "")
+  elseif raw == "" then
+    return {}
   end
 
-  return record.encode(fields, "log")
+  -- Match existing record.decode behavior (strip line endings between records; keep body cleanly)
+  local field_names = with_sig and SIG_FIELD_NAMES or BASE_FIELD_NAMES
+  local nfields = #field_names
+  local commits = {}
+  local cidx = 0
+  local pos = 1
+  local len = #raw
+  local find = string.find
+  local sub = string.sub
+
+  while pos <= len do
+    local rec_end = find(raw, "\30", pos, true)
+    local rec_last = rec_end and (rec_end - 1) or len
+    -- Skip leading newlines/CR between git records
+    while pos <= rec_last do
+      local b = raw:byte(pos)
+      if b == 10 or b == 13 then
+        pos = pos + 1
+      else
+        break
+      end
+    end
+
+    if pos <= rec_last then
+      local entry = {}
+      local fpos = pos
+      for fi = 1, nfields do
+        local fsep = find(raw, "\31", fpos, true)
+        local val
+        if fsep and fsep <= rec_last then
+          val = sub(raw, fpos, fsep - 1)
+          fpos = fsep + 1
+        elseif fpos <= rec_last then
+          val = sub(raw, fpos, rec_last)
+          fpos = rec_last + 1
+        else
+          val = ""
+        end
+        -- Preserve record.decode semantics for multiline body/notes (newlines collapsed as in record.decode)
+        if val:find("\n", 1, true) then
+          val = val:gsub("\r?\n", "")
+        end
+        entry[field_names[fi]] = val
+      end
+      if entry.oid and entry.oid ~= "" then
+        cidx = cidx + 1
+        commits[cidx] = entry
+      end
+    end
+
+    if not rec_end then
+      break
+    end
+    pos = rec_end + 1
+  end
+
+  return commits
+end
+
+local log_list_cache = {}
+local LOG_CACHE_MAX_AGE_MS = 30000
+
+local function has_reflog_flag(options)
+  for i = 1, #options do
+    local o = options[i]
+    if o == "-g" or o == "--walk-reflogs" or (type(o) == "string" and o:find("@{", 1, true)) then
+      return true
+    end
+  end
+  return false
+end
+
+local function clone_commit_list(list)
+  local out = {}
+  for i = 1, #list do
+    local src = list[i]
+    local copy = {}
+    for k, v in pairs(src) do
+      copy[k] = v
+    end
+    out[i] = copy
+  end
+  return out
 end
 
 ---@param options? string[]
@@ -362,44 +502,134 @@ end
 ---@param hidden? boolean Hide from git history
 ---@param graph_color? boolean Render ascii graph in color
 ---@return CommitLogEntry[]
-M.list = util.memoize(function(options, graph, files, hidden, graph_color)
+function M.list(options, graph, files, hidden, graph_color)
   files = files or {}
 
+  local opts = vim.deepcopy(options or {})
   local signature = false
 
-  options = ensure_max(options or {})
-  options = determine_order(options, graph)
-  options, signature = show_signature(options)
-  options = set_date_format(options)
+  opts = ensure_max(opts)
+  opts = determine_order(opts, graph)
+  opts, signature = show_signature(opts)
+  opts = set_date_format(opts)
 
-  local output = git.cli.log
-    .format(format(signature))
-    .args("--no-patch")
-    .arg_list(options)
-    .files(unpack(files))
-    .call({ hidden = hidden, ignore_error = hidden }).stdout
+  local graph_style = config.values.graph_style
+  local date_fmt = config.values.log_date_format
+  local git_dir = git.repo.git_dir
+  local wt_git_dir = git.repo.worktree_git_dir
+  local wt_root = git.repo.worktree_root
 
-  local commits = record.decode(output) ---@type CommitLogEntry[]
-  if vim.tbl_isempty(commits) then
+  local can_cache = git_dir ~= "" and not has_reflog_flag(opts)
+  local refs_fp = can_cache and fs_fast.refs_fingerprint(git_dir, wt_git_dir, wt_root) or nil
+  local cache_key
+  if refs_fp then
+    cache_key = table.concat({
+      wt_root,
+      table.concat(opts, "\0"),
+      graph and "1" or "0",
+      table.concat(files, "\0"),
+      graph_color and "1" or "0",
+      graph_style or "",
+      date_fmt or "",
+      signature and "1" or "0",
+    }, "\1")
+
+    local cached = log_list_cache[cache_key]
+    if cached and cached.refs_fp == refs_fp then
+      local age = vim.uv.now() - cached.ts
+      if date_fmt ~= nil or age < LOG_CACHE_MAX_AGE_MS then
+        return clone_commit_list(cached.result)
+      end
+    end
+  end
+
+  local log_res
+  local graph_res
+  local need_ascii_graph = graph and graph_style == "ascii"
+
+  if need_ascii_graph then
+    -- Run metadata log and ASCII color graph IN PARALLEL instead of sequentially!
+    local graph_opts = vim.deepcopy(opts)
+    util.remove_item_from_table(graph_opts, "--show-signature")
+
+    local ok_par = pcall(function()
+      a.wrap(function(cb)
+        a.util.run_all({
+          function()
+            log_res = git.cli.log
+              .format(signature and SIG_FORMAT or BASE_FORMAT)
+              .args("--no-patch")
+              .arg_list(opts)
+              .files(unpack(files))
+              .call { hidden = hidden, ignore_error = hidden, trim = false, remove_ansi = false }
+          end,
+          function()
+            graph_res = git.cli.log
+              .format("%x1E%H%x00").graph.color
+              .arg_list(graph_opts)
+              .files(unpack(files))
+              .call { ignore_error = true, hidden = true, remove_ansi = false }
+          end,
+        }, cb)
+      end, 1)()
+    end)
+
+    if not ok_par or not log_res then
+      log_res = git.cli.log
+        .format(signature and SIG_FORMAT or BASE_FORMAT)
+        .args("--no-patch")
+        .arg_list(opts)
+        .files(unpack(files))
+        .call { hidden = hidden, ignore_error = hidden, trim = false, remove_ansi = false }
+      graph_res = git.cli.log
+        .format("%x1E%H%x00").graph.color
+        .arg_list(graph_opts)
+        .files(unpack(files))
+        .call { ignore_error = true, hidden = true, remove_ansi = false }
+    end
+  else
+    log_res = git.cli.log
+      .format(signature and SIG_FORMAT or BASE_FORMAT)
+      .args("--no-patch")
+      .arg_list(opts)
+      .files(unpack(files))
+      .call { hidden = hidden, ignore_error = hidden, trim = false, remove_ansi = false }
+  end
+
+  local commits = decode_positional_log(log_res, signature) ---@type CommitLogEntry[]
+  if #commits == 0 then
     return {}
   end
 
   local graph_output
   if graph then
-    if config.values.graph_style == "unicode" then
+    if graph_style == "unicode" then
       graph_output = require("neogit.lib.graph.unicode").build(commits)
-    elseif config.values.graph_style == "kitty" then
+    elseif graph_style == "kitty" then
       graph_output = require("neogit.lib.graph.kitty").build(commits, graph_color)
-    elseif config.values.graph_style == "ascii" then
-      util.remove_item_from_table(options, "--show-signature")
-      graph_output = M.graph(options, files, graph_color)
+    elseif graph_style == "ascii" then
+      graph_output = parse_ansi_graph_output(graph_res.stdout, graph_color)
     end
   else
     graph_output = {}
   end
 
-  return parse_log(commits, graph_output)
-end)
+  local parsed = parse_log(commits, graph_output)
+
+  if cache_key and refs_fp then
+    -- Keep cache bounded
+    if vim.tbl_count(log_list_cache) > 32 then
+      log_list_cache = {}
+    end
+    log_list_cache[cache_key] = {
+      refs_fp = refs_fp,
+      ts = vim.uv.now(),
+      result = clone_commit_list(parsed),
+    }
+  end
+
+  return parsed
+end
 
 ---Determines if commit a is an ancestor of commit b
 ---@param ancestor string commit hash
@@ -423,21 +653,45 @@ function M.parent(commit)
 end
 
 function M.register(meta)
-  meta.update_recent = function(repo_state)
-    repo_state.recent = { items = {} }
-
+  meta.update_recent = function(repo_state, _, ctx)
     local count = config.values.status.recent_commit_count
     local order = state.get({ "NeogitMarginPopup", "-order" }, config.values.commit_order)
+    local is_shortstat = state.get({ "margin", "shortstat" }, false)
+    local date_fmt = config.values.log_date_format
+
+    if ctx and ctx.refs_unchanged then
+      local status = ctx.get_status_snapshot().branch
+      local prev = ctx.prev_cache
+      if
+        ctx.history_unchanged(status)
+        and prev.recent_count == count
+        and prev.recent_order == order
+        and prev.recent_shortstat == is_shortstat
+        and prev.recent_date_fmt == date_fmt
+        and (date_fmt ~= nil or (vim.uv.now() - (prev.timestamp_ms or 0)) < LOG_CACHE_MAX_AGE_MS)
+      then
+        return
+      end
+    end
+
+    repo_state.recent = { items = {} }
 
     if count > 0 then
-      local args = { "--max-count=" .. tostring(count) }
-      local graph = nil
-      if order and order ~= "" then
-        table.insert(args, "--" .. order .. "-order")
-        graph = {}
+      local list
+      if ctx and ctx.get_recent_commits then
+        list = ctx.get_recent_commits()
+      else
+        local args = { "--max-count=" .. tostring(count) }
+        if order and order ~= "" then
+          table.insert(args, "--" .. order .. "-order")
+        end
+        list = M.list(args, nil, {}, true)
       end
 
-      repo_state.recent.items = util.filter_map(M.list(args, graph, {}, true), M.present_commit)
+      local remotes = ctx and ctx.get_remotes() or git.remote.list()
+      repo_state.recent.items = util.filter_map(list, function(c)
+        return M.present_commit(c, remotes)
+      end)
     end
   end
 end
@@ -462,8 +716,10 @@ end
 ---@field decoration CommitBranchInfo
 ---@field commit CommitLogEntry[]
 
+---@param commit CommitLogEntry
+---@param remotes? string[]
 ---@return nil|CommitItem
-function M.present_commit(commit)
+function M.present_commit(commit, remotes)
   if not commit.oid then
     return
   end
@@ -476,7 +732,7 @@ function M.present_commit(commit)
 
   return {
     name = string.format("%s %s", commit.abbreviated_commit, commit.subject or "<empty>"),
-    decoration = M.branch_info(commit.ref_name, git.remote.list()),
+    decoration = M.branch_info(commit.ref_name, remotes or git.remote.list()),
     oid = commit.oid,
     commit = commit,
     shortstat = shortstat,
@@ -565,7 +821,7 @@ function M.log_message(skip)
     .call({ ignore_error = true }).stdout
 end
 
-M.abbreviated_size = util.memoize(function()
+local abbrev_size_memo = util.memoize(function()
   local commits = M.list({ "HEAD", "--max-count=1" }, nil, {}, true)
   if vim.tbl_isempty(commits) then
     return 7
@@ -573,6 +829,14 @@ M.abbreviated_size = util.memoize(function()
     return string.len(commits[1].abbreviated_commit)
   end
 end, { timeout = math.huge })
+
+function M.abbreviated_size()
+  local abbrev = git.repo.state.head and git.repo.state.head.abbrev
+  if abbrev and abbrev ~= "" and abbrev ~= "(initial)" then
+    return #abbrev
+  end
+  return abbrev_size_memo()
+end
 
 function M.decorate(oid)
   local result = git.cli.log.format("%D").max_count(1).args(oid).call().stdout
