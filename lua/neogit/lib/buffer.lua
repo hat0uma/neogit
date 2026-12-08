@@ -151,7 +151,10 @@ function Buffer:_ensure_lazy_hl_provider()
             or self._lazy_diff_regions
           )
         then
-          pcall(self._paint_lazy_highlights, self, topline, botline)
+          local ok, err = pcall(self._paint_lazy_highlights, self, topline, botline)
+          if not ok then
+            logger.debug("[BUFFER] Lazy highlight paint error: " .. tostring(err))
+          end
         end
         return false
       end,
@@ -186,19 +189,24 @@ function Buffer:_paint_lazy_highlights(topline, botline)
   local add_hl = api.nvim_buf_add_highlight
   local set_extmark = api.nvim_buf_set_extmark
 
+  local line_count = api.nvim_buf_line_count(handle)
   local p_top = math.max(0, topline - 40)
-  local p_bot = botline + 80
+  local p_bot = math.min(botline + 80, line_count - 1)
 
   if by_line then
     for lnum = p_top, p_bot do
       local list = by_line[lnum]
       if list then
+        -- Clear before painting so a permanently failing line cannot stall all subsequent lines on every redraw
         by_line[lnum] = nil
         for i = 1, #list do
           local h = list[i]
           local ns_id = h[5] and self:get_namespace_id(h[5]) or default_ns
           if ns_id then
-            add_hl(handle, ns_id, h[4], lnum, h[2], h[3])
+            local ok, err = pcall(add_hl, handle, ns_id, h[4], lnum, h[2], h[3])
+            if not ok then
+              logger.debug("[BUFFER] Lazy highlight error: " .. tostring(err))
+            end
           end
         end
       end
@@ -212,16 +220,17 @@ function Buffer:_paint_lazy_highlights(topline, botline)
         fast_by_line[lnum] = nil
         for i = 1, #spans do
           local s = spans[i]
-          add_hl(handle, default_ns, s[3], lnum, s[1], s[2])
+          local ok, err = pcall(add_hl, handle, default_ns, s[3], lnum, s[1], s[2])
+          if not ok then
+            logger.debug("[BUFFER] Lazy fast highlight error: " .. tostring(err))
+          end
         end
       end
     end
   end
 
   if line_hl_by_line then
-    local line_count = api.nvim_buf_line_count(handle)
-    local max_lnum = math.min(p_bot, line_count - 1)
-    for lnum = p_top, max_lnum do
+    for lnum = p_top, p_bot do
       local list = line_hl_by_line[lnum]
       if list then
         line_hl_by_line[lnum] = nil
@@ -230,13 +239,16 @@ function Buffer:_paint_lazy_highlights(topline, botline)
           local opts = hl[3]
           local ns_id = (opts and opts.namespace) and self:get_namespace_id(opts.namespace) or default_ns
           if ns_id then
-            set_extmark(handle, ns_id, lnum, 0, {
+            local ok, err = pcall(set_extmark, handle, ns_id, lnum, 0, {
               hl_group = hl[2],
               end_row = lnum + 1,
               end_col = 0,
               hl_eol = true,
               priority = (opts and opts.priority) or 190,
             })
+            if not ok then
+              logger.debug("[BUFFER] Lazy line highlight error: " .. tostring(err))
+            end
           end
         end
       end
@@ -250,6 +262,7 @@ function Buffer:_paint_lazy_highlights(topline, botline)
       local r = diff_regions[i]
       if not r._painted then
         if r.last_line >= p_top and r.first_line <= p_bot then
+          -- Mark painted before apply so a broken parser/query is not re-executed on every redraw
           r._painted = true
           if not batch then
             batch = { r }
@@ -262,7 +275,10 @@ function Buffer:_paint_lazy_highlights(topline, botline)
       end
     end
     if batch then
-      diff_highlights.apply(self, batch)
+      local ok, err = pcall(diff_highlights.apply, self, batch)
+      if not ok then
+        logger.debug("[BUFFER] Lazy diff_highlights.apply error: " .. tostring(err))
+      end
     end
     if remaining == 0 then
       self._lazy_diff_regions = nil
@@ -457,6 +473,9 @@ function Buffer:set_folds(folds)
       api.nvim_exec2(script, {})
     end)
     if not ok then
+      pcall(api.nvim_win_call, self.win_handle, function()
+        pcall(vim.cmd, "silent! normal! zE")
+      end)
       for i = 1, #folds do
         local f = folds[i]
         pcall(self.create_fold, self, f[1], f[2], f[3])

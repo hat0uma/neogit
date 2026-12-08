@@ -56,7 +56,20 @@ local function is_full_oid(id)
 end
 
 local function cache_get(key)
-  return commit_cache[key]
+  local val = commit_cache[key]
+  if val then
+    -- Promote hit to tail for true LRU eviction
+    for i = 1, #commit_cache_order do
+      if commit_cache_order[i] == key then
+        if i < #commit_cache_order then
+          table.remove(commit_cache_order, i)
+          commit_cache_order[#commit_cache_order + 1] = key
+        end
+        break
+      end
+    end
+  end
+  return val
 end
 
 local function cache_put(key, val)
@@ -68,6 +81,16 @@ local function cache_put(key, val)
     end
   end
   commit_cache[key] = val
+end
+
+local function is_signature_stderr_line(line)
+  local lower = line:lower()
+  return lower:find("gpg", 1, true) ~= nil
+    or lower:find("ssh-keygen", 1, true) ~= nil
+    or lower:find("allowedsigners", 1, true) ~= nil
+    or lower:find("principal", 1, true) ~= nil
+    or lower:find("signature", 1, true) ~= nil
+    or lower:find("signing", 1, true) ~= nil
 end
 
 function M.invalidate_cache()
@@ -101,6 +124,8 @@ local function fetch_commit_data(commit_id)
   local cmd = git.cli.show.format("fuller").args("--no-color", "--stat", "--patch")
   if verify then
     cmd = cmd.args("--show-signature")
+  else
+    cmd = cmd.args("--no-show-signature")
   end
   if date_fmt ~= nil then
     cmd = cmd.args("--date=format:" .. date_fmt)
@@ -129,7 +154,7 @@ local function fetch_commit_data(commit_id)
     -- `git show --show-signature` emits "No signature" on stdout and the real error on stderr.
     local err_lines = {}
     for _, el in ipairs(vim.split(res.stderr_raw:gsub("\r", ""), "\n", { plain = true })) do
-      if el ~= "" then
+      if el ~= "" and is_signature_stderr_line(el) then
         err_lines[#err_lines + 1] = el
       end
     end

@@ -331,23 +331,30 @@ local function prefetch_section_diffs(section)
   end
 
   local by_name = {}
+  local pending_names = {}
   local pending_count = 0
+  local total_bytes = 0
   local max_batch_file_bytes = 256 * 1024
+  local max_batch_total_bytes = 512 * 1024
+
   for i = 1, #items do
     local it = items[i]
     if
       rawget(it, "diff") == nil
       and it.mode ~= "R"
+      and it.mode ~= "D"
       and not (it.mode and it.mode:match("^[UAD][UAD]"))
       and not it.submodule
     then
       local st = it.absolute_path and vim.uv.fs_stat(it.absolute_path) or nil
-      if st and st.size and st.size > max_batch_file_bytes then
-        -- Avoid parsing huge lockfiles / generated blobs when expanding a small file
-        return
+      if not st or not st.size or st.size > max_batch_file_bytes then
+        -- Skip files with unknown size or huge lockfiles/generated blobs from batch prefetch
+      elseif total_bytes + st.size <= max_batch_total_bytes then
+        total_bytes = total_bytes + st.size
+        by_name[it.name] = it
+        pending_count = pending_count + 1
+        pending_names[pending_count] = it.name
       end
-      by_name[it.name] = it
-      pending_count = pending_count + 1
     end
   end
 
@@ -355,11 +362,15 @@ local function prefetch_section_diffs(section)
     return
   end
 
-  local res
-  if section == "staged" then
-    res = git.cli.diff.no_ext_diff.cached.call { hidden = true }
-  else
-    res = git.cli.diff.no_ext_diff.call { hidden = true }
+  local ok_diff, res = pcall(function()
+    if section == "staged" then
+      return git.cli.diff.no_ext_diff.cached.files(unpack(pending_names)).call { hidden = true }
+    else
+      return git.cli.diff.no_ext_diff.files(unpack(pending_names)).call { hidden = true }
+    end
+  end)
+  if not ok_diff or not res then
+    return
   end
 
   local stdout = res.stdout
@@ -371,7 +382,7 @@ local function prefetch_section_diffs(section)
   local cur_block = nil
   for i = 1, #stdout do
     local line = stdout[i]
-    if line:sub(1, 11) == "diff --git " then
+    if line:sub(1, 5) == "diff " then
       if cur_block then
         blocks[#blocks + 1] = cur_block
       end
@@ -386,16 +397,18 @@ local function prefetch_section_diffs(section)
 
   for i = 1, #blocks do
     local blk = blocks[i]
-    local parsed = parse_diff(blk, nil)
-    local target = parsed.file ~= "" and by_name[parsed.file] or nil
-    if not target and blk[1] then
-      local b_path = blk[1]:match("^diff %-%-git a/.+ b/(.+)$")
-      if b_path then
-        target = by_name[b_path]
+    if blk[1] and blk[1]:sub(1, 11) == "diff --git " then
+      local parsed = parse_diff(blk, nil)
+      local target = parsed.file ~= "" and by_name[parsed.file] or nil
+      if not target then
+        local b_path = blk[1]:match("^diff %-%-git a/.+ b/(.+)$")
+        if b_path then
+          target = by_name[b_path]
+        end
       end
-    end
-    if target and rawget(target, "diff") == nil then
-      target.diff = parsed
+      if target and rawget(target, "diff") == nil then
+        target.diff = parsed
+      end
     end
   end
 end

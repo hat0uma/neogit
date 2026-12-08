@@ -540,32 +540,11 @@ local BASE_FIELD_NAMES = {
   "unix_date",
 }
 
-local SIG_FIELD_NAMES = {
-  "oid",
-  "abbreviated_commit",
-  "tree",
-  "abbreviated_tree",
-  "parent",
-  "abbreviated_parent",
-  "ref_name",
-  "encoding",
-  "subject",
-  "sanitized_subject_line",
-  "body",
-  "commit_notes",
-  "author_name",
-  "author_email",
-  "author_date",
-  "committer_name",
-  "committer_email",
-  "committer_date",
-  "rel_date",
-  "log_date",
-  "unix_date",
+local SIG_FIELD_NAMES = vim.list_extend(vim.deepcopy(BASE_FIELD_NAMES), {
   "signer",
   "signer_key",
   "verification_flag",
-}
+})
 
 local BASE_FORMAT = table.concat({
   "%H", "%h", "%T", "%t", "%P", "%p", "%D", "%e", "%s", "%f", "%b", "%N",
@@ -647,11 +626,35 @@ end
 local log_list_cache = {}
 local LOG_CACHE_MAX_AGE_MS = 30000
 
-local function has_reflog_flag(options)
+local MUTABLE_PSEUDOREFS = {
+  "ORIG_HEAD",
+  "FETCH_HEAD",
+  "MERGE_HEAD",
+  "CHERRY_PICK_HEAD",
+  "REVERT_HEAD",
+  "BISECT_HEAD",
+}
+
+local function has_uncacheable_log_flag(options)
   for i = 1, #options do
     local o = options[i]
-    if o == "-g" or o == "--walk-reflogs" or (type(o) == "string" and o:find("@{", 1, true)) then
-      return true
+    if type(o) == "string" then
+      if
+        o == "-g"
+        or o == "--walk-reflogs"
+        or o:find("@{", 1, true)
+        or o:sub(1, 7) == "--since"
+        or o:sub(1, 7) == "--after"
+        or o:sub(1, 7) == "--until"
+        or o:sub(1, 8) == "--before"
+      then
+        return true
+      end
+      for j = 1, #MUTABLE_PSEUDOREFS do
+        if o:find(MUTABLE_PSEUDOREFS[j], 1, true) then
+          return true
+        end
+      end
     end
   end
   return false
@@ -693,7 +696,7 @@ function M.list(options, graph, files, hidden, graph_color)
   local wt_git_dir = git.repo.worktree_git_dir
   local wt_root = git.repo.worktree_root
 
-  local can_cache = git_dir ~= "" and not has_reflog_flag(opts)
+  local can_cache = git_dir ~= "" and not has_uncacheable_log_flag(opts)
   local refs_fp = can_cache and fs_fast.refs_fingerprint(git_dir, wt_git_dir, wt_root) or nil
   local cache_key
   if refs_fp then
@@ -711,7 +714,7 @@ function M.list(options, graph, files, hidden, graph_color)
     local cached = log_list_cache[cache_key]
     if cached and cached.refs_fp == refs_fp then
       local age = vim.uv.now() - cached.ts
-      if date_fmt ~= nil or age < LOG_CACHE_MAX_AGE_MS then
+      if age < LOG_CACHE_MAX_AGE_MS then
         return clone_commit_list(cached.result)
       end
     end
@@ -728,7 +731,7 @@ function M.list(options, graph, files, hidden, graph_color)
 
     local ok_par = pcall(function()
       a.wrap(function(cb)
-        a.util.run_all({
+        local par_task = a.util.run_all({
           function()
             log_res = git.cli.log
               .format(signature and SIG_FORMAT or BASE_FORMAT)
@@ -745,21 +748,28 @@ function M.list(options, graph, files, hidden, graph_color)
               .call { ignore_error = true, hidden = true, remove_ansi = false }
           end,
         }, cb)
+        return function()
+          par_task:cancel()
+        end
       end, 1)()
     end)
 
-    if not ok_par or not log_res then
-      log_res = git.cli.log
-        .format(signature and SIG_FORMAT or BASE_FORMAT)
-        .args("--no-patch")
-        .arg_list(opts)
-        .files(unpack(files))
-        .call { hidden = hidden, ignore_error = hidden, trim = false, remove_ansi = false }
-      graph_res = git.cli.log
-        .format("%x1E%H%x00").graph.color
-        .arg_list(graph_opts)
-        .files(unpack(files))
-        .call { ignore_error = true, hidden = true, remove_ansi = false }
+    if not ok_par or not log_res or not graph_res then
+      if not log_res then
+        log_res = git.cli.log
+          .format(signature and SIG_FORMAT or BASE_FORMAT)
+          .args("--no-patch")
+          .arg_list(opts)
+          .files(unpack(files))
+          .call { hidden = hidden, ignore_error = hidden, trim = false, remove_ansi = false }
+      end
+      if not graph_res then
+        graph_res = git.cli.log
+          .format("%x1E%H%x00").graph.color
+          .arg_list(graph_opts)
+          .files(unpack(files))
+          .call { ignore_error = true, hidden = true, remove_ansi = false }
+      end
     end
   else
     log_res = git.cli.log
@@ -782,7 +792,7 @@ function M.list(options, graph, files, hidden, graph_color)
     elseif graph_style == "kitty" then
       graph_output = require("neogit.lib.graph.kitty").build(commits, graph_color)
     elseif graph_style == "ascii" then
-      graph_output = parse_ansi_graph_output(graph_res.stdout, graph_color)
+      graph_output = parse_ansi_graph_output((graph_res and graph_res.stdout) or {}, graph_color)
     end
   else
     graph_output = {}
@@ -834,16 +844,19 @@ function M.register(meta)
     local date_fmt = config.values.log_date_format
 
     if ctx and ctx.refs_unchanged then
-      local status = ctx.get_status_snapshot().branch
+      local snap = ctx.get_status_snapshot()
+      local status = snap and snap.branch or nil
       local prev = ctx.prev_cache
       if
-        ctx.history_unchanged(status)
+        status
+        and ctx.history_unchanged(status)
         and prev.recent_count == count
         and prev.recent_order == order
         and prev.recent_shortstat == is_shortstat
         and prev.recent_date_fmt == date_fmt
-        and (date_fmt ~= nil or (vim.uv.now() - (prev.timestamp_ms or 0)) < LOG_CACHE_MAX_AGE_MS)
+        and (vim.uv.now() - (prev.timestamp_ms or 0)) < LOG_CACHE_MAX_AGE_MS
       then
+        ctx._recent_reused = true
         return
       end
     end

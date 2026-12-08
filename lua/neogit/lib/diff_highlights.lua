@@ -215,9 +215,11 @@ function M.apply(buf, regions)
               ts_parser:for_each_tree(function(tree, ltree)
                 local llang = ltree:lang()
                 local query = lang_query_cache[llang]
-                if query == nil then
-                  query = vim.treesitter.query.get(llang, "highlights") or false
-                  lang_query_cache[llang] = query
+                if not query then
+                  query = vim.treesitter.query.get(llang, "highlights")
+                  if query then
+                    lang_query_cache[llang] = query
+                  end
                 end
                 if not query then
                   return

@@ -155,8 +155,6 @@ local SPACES = setmetatable({}, {
   end,
 })
 
-local FAST_LINE_OPTS = { foldable = false, folded = false }
-
 ---Pre-bake a graph into a single string + relative highlight spans `{ col_start, col_end, hl_group }`.
 ---@param graph table|string
 ---@param base_col integer
@@ -170,7 +168,6 @@ local function bake_graph(graph, base_col, remove_dots)
     local n_parts = 0
     local n_spans = 0
     local cur_hl = nil
-    local cur_start = base_col
 
     for i = 1, #graph do
       local g = graph[i]
@@ -188,12 +185,10 @@ local function bake_graph(graph, base_col, remove_dots)
         n_spans = n_spans + 1
         spans[n_spans] = { col, next_col, hl }
         cur_hl = hl
-        cur_start = col
       end
       col = next_col
     end
 
-    local _ = cur_start
     return table.concat(parts), spans
   else
     local s = tostring(graph or "")
@@ -223,49 +218,6 @@ local function append_spans(base_spans, extra1, extra2, extra3)
     out[n] = extra3
   end
   return out
-end
----@return Component[]
-local function build_graph(graph, opts)
-  local remove_dots = opts and opts.remove_dots
-
-  if type(graph) == "table" then
-    local out = {}
-    local n = 0
-    local cur_color = nil
-    local cur_parts = nil
-
-    for i = 1, #graph do
-      local g = graph[i]
-      local char = g.text
-      if remove_dots and DOT_CHARS[char] then
-        char = ""
-      end
-      local color = g.color
-      if color == cur_color and cur_parts then
-        cur_parts[#cur_parts + 1] = char
-      else
-        if cur_parts then
-          n = n + 1
-          out[n] = text(#cur_parts == 1 and cur_parts[1] or table.concat(cur_parts), {
-            highlight = GRAPH_HL[cur_color],
-          })
-        end
-        cur_color = color
-        cur_parts = { char }
-      end
-    end
-
-    if cur_parts then
-      n = n + 1
-      out[n] = text(#cur_parts == 1 and cur_parts[1] or table.concat(cur_parts), {
-        highlight = GRAPH_HL[cur_color],
-      })
-    end
-
-    return out
-  else
-    return { text(graph, { highlight = "Include" }) }
-  end
 end
 
 -- - '%G?': show "G" for a good (valid) signature,
@@ -511,7 +463,7 @@ M.CommitEntry = Component.new(function(commit, remotes, args)
     {
       tag = "fast_lines",
       lines = all_lines,
-      options = FAST_LINE_OPTS,
+      options = { foldable = false, folded = false },
     },
   }, {
     item = commit,
@@ -529,7 +481,7 @@ M.CommitGraph = Component.new(function(commit, padding)
     {
       tag = "fast_lines",
       lines = { { pad .. g_text, g_spans } },
-      options = FAST_LINE_OPTS,
+      options = { foldable = false, folded = false },
     },
   }
 end)
