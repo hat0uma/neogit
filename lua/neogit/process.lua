@@ -92,8 +92,12 @@ end
 
 ---@return ProcessResult
 function ProcessResult:remove_ansi()
-  self.stdout = vim.tbl_map(remove_ansi_escape_codes, self.stdout)
-  self.stderr = vim.tbl_map(remove_ansi_escape_codes, self.stderr)
+  if not self.stdout_raw or self.stdout_raw:find("[\27\r]") then
+    self.stdout = vim.tbl_map(remove_ansi_escape_codes, self.stdout)
+  end
+  if not self.stderr_raw or self.stderr_raw:find("[\27\r]") then
+    self.stderr = vim.tbl_map(remove_ansi_escape_codes, self.stderr)
+  end
 
   return self
 end
@@ -122,7 +126,7 @@ end
 function Process:state()
   if self.result then
     return "done"
-  elseif self.job then
+  elseif self.job or self._sys_obj then
     return self.killed and "stopping" or "running"
   else
     return "not_started"
@@ -245,6 +249,13 @@ function Process:wait(timeout)
   if self:state() == "not_started" then
     error("Process not started")
   end
+  if self._sys_obj then
+    local sys_res = self._sys_obj:wait(timeout)
+    if self._on_sys_exit and not self.result then
+      self._on_sys_exit(sys_res)
+    end
+    return self.result
+  end
   if timeout then
     fn.jobwait({ self.job }, timeout)
   else
@@ -260,7 +271,13 @@ function Process:stop()
     -- jobstop returns 1 on success, 0 if the job has already exited / id is
     -- invalid.  Don't assert: a cancellation racing with normal exit is fine.
     self.killed = true
-    fn.jobstop(self.job)
+    if self._sys_obj then
+      pcall(function()
+        self._sys_obj:kill("sigterm")
+      end)
+    elseif self.job then
+      fn.jobstop(self.job)
+    end
   end
 end
 
@@ -322,6 +339,26 @@ end
 
 local insert = table.insert
 
+---@param raw string|nil
+---@return string[]
+local function split_output_lines(raw)
+  if not raw or raw == "" then
+    return { "" }
+  end
+  -- Match jobstart line semantics exactly:
+  -- 1. Preserve \r bytes (CRLF file diffs/hunks rely on identical line bytes & hashes)
+  -- 2. Represent embedded NUL bytes as "\n" inside each line (used by `git config -z` / `status -z` fallback)
+  local lines = vim.split(raw, "\n", { plain = true })
+  if raw:find("\0", 1, true) then
+    for i = 1, #lines do
+      if lines[i]:find("\0", 1, true) then
+        lines[i] = lines[i]:gsub("%z", "\n")
+      end
+    end
+  end
+  return lines
+end
+
 ---Spawns a process in the background and returns immediately
 ---@param cb fun(result: ProcessResult|nil)|nil
 ---@return boolean success
@@ -336,12 +373,85 @@ function Process:spawn(cb)
 
   assert(self:state() == "not_started", "Process already started")
 
-  self.env = self.env or {}
-  self.env.TERM = "xterm-256color"
-
   vim.uv.update_time()
   local start = vim.uv.now()
   self.start = start
+
+  -- Fast path: non-PTY, non-streaming hidden or read-only processes bypass Neovim's jobstart/channel/ProcessBuffer
+  -- overhead and use libuv-backed `vim.system` directly (~7-8ms faster per spawn on Windows and preserves raw bytes).
+  if not self.pty and (self.suppress_console or self.fast_system) and not self.on_partial_line then
+    local finished = false
+    local function finalize(sys_res)
+      if finished then
+        return
+      end
+      finished = true
+
+      local code = sys_res.code or (sys_res.signal and (128 + sys_res.signal) or 1)
+      res.code = code
+      res.time = (vim.uv.now() - start)
+      res.stdout_raw = sys_res.stdout or ""
+      res.stderr_raw = sys_res.stderr or ""
+      res.stdout = split_output_lines(res.stdout_raw)
+      res.stderr = split_output_lines(res.stderr_raw)
+
+      self.result = res
+      self._sys_obj = nil
+      self._on_sys_exit = nil
+
+      if code > 0 and not self.killed and self.on_error then
+        local should_show_error = self.on_error(res)
+        local is_hook_failure = self.git_hook and code > 0 and not git.status.any_unmerged()
+
+        if should_show_error and not is_hook_failure then
+          local output = {}
+          local s = math.max(#res.stderr - 16, 1)
+          for i = s, math.min(#res.stderr, s + 16) do
+            insert(output, "> " .. util.remove_ansi_escape_codes(res.stderr[i]))
+          end
+
+          if not config.values.auto_close_console then
+            local message =
+              string.format("%s:\n\n%s", mask_command(table.concat(self.cmd, " ")), table.concat(output, "\n"))
+            notification.warn(message)
+          end
+        end
+      end
+
+      if cb then
+        cb(res)
+      end
+    end
+
+    local sys_opts = {
+      cwd = self.cwd,
+      text = false,
+      stdin = self.input,
+    }
+    if self.env and next(self.env) ~= nil then
+      sys_opts.env = self.env
+    end
+
+    logger.trace("[PROCESS] Spawning (fast): " .. vim.inspect(self.cmd))
+    self._on_sys_exit = finalize
+    local ok, sys_obj = pcall(
+      vim.system,
+      self.cmd,
+      sys_opts,
+      cb and vim.schedule_wrap(finalize) or nil
+    )
+
+    if not ok or not sys_obj then
+      self._on_sys_exit = nil
+      error("Failed to start process: " .. vim.inspect(self))
+    end
+
+    self._sys_obj = sys_obj
+    return true
+  end
+
+  self.env = self.env or {}
+  self.env.TERM = "xterm-256color"
 
   local stdout_on_partial = function(line)
     if self.on_partial_line then

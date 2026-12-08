@@ -3,6 +3,52 @@ local process = require("neogit.process")
 local util = require("neogit.lib.util")
 local Path = require("neogit.lib.path")
 local runner = require("neogit.runner")
+local fs_fast = require("neogit.lib.git.fs_fast")
+
+local fast_readonly_subcommands = {
+  status = true,
+  log = true,
+  ["rev-parse"] = true,
+  describe = true,
+  ["for-each-ref"] = true,
+  show = true,
+  ["ls-files"] = true,
+  ["ls-tree"] = true,
+  ["rev-list"] = true,
+  ["merge-base"] = true,
+  reflog = true,
+  ["show-ref"] = true,
+  ["name-rev"] = true,
+  cherry = true,
+  diff = true,
+}
+
+local function is_safe_readonly_invocation(subcommand, cmd)
+  if subcommand == "log" then
+    for i = 1, #cmd do
+      local a = cmd[i]
+      if a == "--show-signature" or (type(a) == "string" and a:find("%G", 1, true)) then
+        return false
+      end
+    end
+    return true
+  elseif subcommand == "diff" then
+    return vim.tbl_contains(cmd, "--no-ext-diff")
+  elseif subcommand == "config" then
+    return vim.tbl_contains(cmd, "--get")
+      or vim.tbl_contains(cmd, "--get-all")
+      or vim.tbl_contains(cmd, "--list")
+  elseif subcommand == "remote" then
+    return #cmd == 0 or cmd[1] == "get-url"
+  elseif subcommand == "branch" then
+    return vim.tbl_contains(cmd, "--show-current")
+  elseif subcommand == "stash" then
+    return cmd[1] == "list"
+  elseif subcommand == "tag" then
+    return vim.tbl_contains(cmd, "--list")
+  end
+  return fast_readonly_subcommands[subcommand] == true
+end
 
 ---Get the configured git executable path
 ---@return string
@@ -1037,37 +1083,25 @@ local configurations = {
 ---@param dir string
 ---@return string Absolute path of current worktree
 local function worktree_root(dir)
-  local cmd = { get_git_executable(), "-C", dir, "rev-parse", "--show-toplevel" }
-  local result = vim.system(cmd, { text = true }):wait()
-
-  return Path:new(vim.trim(result.stdout)):absolute()
+  return fs_fast.discover(dir, get_git_executable()).worktree_root
 end
 
 ---@param dir string
 ---@return string Absolute path of `.git/` directory
 local function git_dir(dir)
-  local cmd = { get_git_executable(), "-C", dir, "rev-parse", "--git-common-dir" }
-  local result = vim.system(cmd, { text = true }):wait()
-
-  return Path:new(vim.trim(result.stdout)):absolute()
+  return fs_fast.discover(dir, get_git_executable()).git_dir
 end
 
 ---@param dir string
 ---@return string Absolute path of `.git/` directory
 local function worktree_git_dir(dir)
-  local cmd = { get_git_executable(), "-C", dir, "rev-parse", "--git-dir" }
-  local result = vim.system(cmd, { text = true }):wait()
-
-  return Path:new(vim.trim(result.stdout)):absolute()
+  return fs_fast.discover(dir, get_git_executable()).worktree_git_dir
 end
 
 ---@param dir string
 ---@return boolean
 local function is_inside_worktree(dir)
-  local cmd = { get_git_executable(), "-C", dir, "rev-parse", "--is-inside-work-tree" }
-  local result = vim.system(cmd):wait()
-
-  return result.code == 0
+  return fs_fast.discover(dir, get_git_executable()).is_inside_worktree
 end
 
 local k_state = {}
@@ -1221,9 +1255,20 @@ local function new_builder(subcommand)
       table.insert(cmd, "-")
     end
 
+    local git_exe = get_git_executable()
+    local has_hook = git.hooks.exists(subcommand) and not vim.tbl_contains(cmd, "--no-verify")
+    local suppress = not not (opts.hidden or opts.long)
+    local is_readonly = is_safe_readonly_invocation(subcommand, cmd)
+    local use_fast_exe = not state.in_pty and not has_hook and is_readonly
+    local use_fast_system = not state.in_pty and not has_hook and (suppress or is_readonly)
+
+    if use_fast_exe then
+      git_exe = fs_fast.resolve_fast_git_exe(git_exe)
+    end
+
     -- stylua: ignore
     local base = {
-      get_git_executable(),
+      git_exe,
       "--no-pager",
       "--no-optional-locks",
       "-c", "core.preloadindex=true",
@@ -1245,8 +1290,9 @@ local function new_builder(subcommand)
       input = state.input,
       on_error = opts.on_error,
       pty = state.in_pty,
-      git_hook = git.hooks.exists(subcommand) and not vim.tbl_contains(cmd, "--no-verify"),
-      suppress_console = not not (opts.hidden or opts.long),
+      git_hook = has_hook,
+      suppress_console = suppress,
+      fast_system = use_fast_system,
       user_command = false,
     }
   end

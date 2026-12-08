@@ -113,7 +113,7 @@ end
 function Task:wait(timeout)
   vim.wait(timeout or 2000, function()
     return self._done
-  end, 20, false)
+  end, 1, false)
   return self._done, self._cancelled
 end
 
@@ -379,7 +379,7 @@ function M.util.block_on(async_fn, timeout)
 
   vim.wait(timeout or 2000, function()
     return outcome ~= nil
-  end, 20, false)
+  end, 1, false)
 
   if not outcome then
     task:cancel()
