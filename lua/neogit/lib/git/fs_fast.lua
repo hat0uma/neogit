@@ -90,65 +90,34 @@ end
 ---@field worktree_git_dir string
 ---@field git_dir string
 
----@param start_dir string
----@return GitDiscovery|nil
-local function walk_up_for_git(start_dir)
+local function normalize_drive_letter(p)
+  if is_win and type(p) == "string" then
+    return (p:gsub("^(%a:)", string.upper))
+  end
+  return p
+end
+
+local function has_dir_entries(dir)
+  local h = uv.fs_scandir(dir)
+  if not h then
+    return false
+  end
+  return uv.fs_scandir_next(h) ~= nil
+end
+
+local function looks_like_bare_repo(start_dir)
   local cur = start_dir:gsub("\\", "/")
   if #cur > 1 and cur:sub(-1) == "/" and not cur:match("^%a:/$") then
     cur = cur:sub(1, -2)
   end
-
   while cur and cur ~= "" do
-    if cur:match("/%.git$") or cur:match("/%.git/") then
-      return nil
-    end
-
-    local dotgit = cur .. "/.git"
-    local st = uv.fs_stat(dotgit)
-    if st then
-      if st.type == "directory" then
-        if uv.fs_stat(dotgit .. "/HEAD") then
-          local wt_root = Path:new(cur):absolute()
-          local wt_git_dir = Path:new(dotgit):absolute()
-          local common_file = read_file(dotgit .. "/commondir")
-          local common_dir = wt_git_dir
-          if common_file then
-            local rel = vim.trim(common_file)
-            if rel ~= "" then
-              common_dir = resolve_rel(dotgit, rel)
-            end
-          end
-          return {
-            is_inside_worktree = true,
-            worktree_root = wt_root,
-            worktree_git_dir = wt_git_dir,
-            git_dir = common_dir,
-          }
-        end
-      elseif st.type == "file" then
-        local content = read_file(dotgit)
-        local gd = content and content:match("^gitdir:%s*(.-)%s*$")
-        if gd and gd ~= "" then
-          local wt_root = Path:new(cur):absolute()
-          local wt_git_dir = resolve_rel(cur, gd)
-          local common_file = read_file(wt_git_dir .. "/commondir")
-          local common_dir = wt_git_dir
-          if common_file then
-            local rel = vim.trim(common_file)
-            if rel ~= "" then
-              common_dir = resolve_rel(wt_git_dir, rel)
-            end
-          end
-          return {
-            is_inside_worktree = true,
-            worktree_root = wt_root,
-            worktree_git_dir = wt_git_dir,
-            git_dir = common_dir,
-          }
-        end
+    local head_st = uv.fs_stat(cur .. "/HEAD")
+    if head_st and head_st.type == "file" then
+      local obj_st = uv.fs_stat(cur .. "/objects")
+      if obj_st and obj_st.type == "directory" then
+        return true
       end
     end
-
     local parent = vim.fs.dirname(cur)
     if not parent or parent == cur then
       break
@@ -158,8 +127,89 @@ local function walk_up_for_git(start_dir)
       cur = cur:sub(1, -2)
     end
   end
+  return false
+end
 
-  return nil
+---@param start_dir string
+---@return GitDiscovery|nil, boolean broken_gitfile
+local function walk_up_for_git(start_dir)
+  local cur = normalize_drive_letter(start_dir:gsub("\\", "/"))
+  if #cur > 1 and cur:sub(-1) == "/" and not cur:match("^%a:/$") then
+    cur = cur:sub(1, -2)
+  end
+
+  while cur and cur ~= "" do
+    if cur:match("/%.git$") or cur:match("/%.git/") then
+      return nil, false
+    end
+
+    local dotgit = cur .. "/.git"
+    local st = uv.fs_stat(dotgit)
+    if st then
+      if st.type == "directory" then
+        if uv.fs_stat(dotgit .. "/HEAD") then
+          local wt_root = normalize_drive_letter(Path:new(cur):absolute())
+          local wt_git_dir = normalize_drive_letter(Path:new(dotgit):absolute())
+          local common_file = read_file(dotgit .. "/commondir")
+          local common_dir = wt_git_dir
+          if common_file then
+            local rel = vim.trim(common_file)
+            if rel ~= "" then
+              common_dir = normalize_drive_letter(resolve_rel(dotgit, rel))
+            end
+          end
+          return {
+            is_inside_worktree = true,
+            worktree_root = wt_root,
+            worktree_git_dir = wt_git_dir,
+            git_dir = common_dir,
+          }, false
+        end
+      elseif st.type == "file" then
+        local content = read_file(dotgit)
+        local gd = content and content:match("^gitdir:%s*(.-)%s*$")
+        if gd and gd ~= "" then
+          local wt_git_dir = normalize_drive_letter(resolve_rel(cur, gd))
+          -- Validate target gitdir actually exists and contains HEAD; otherwise bail out to git
+          if not uv.fs_stat(wt_git_dir .. "/HEAD") then
+            return nil, true
+          end
+          local wt_root = normalize_drive_letter(Path:new(cur):absolute())
+          local common_file = read_file(wt_git_dir .. "/commondir")
+          local common_dir = wt_git_dir
+          if common_file then
+            local rel = vim.trim(common_file)
+            if rel ~= "" then
+              common_dir = normalize_drive_letter(resolve_rel(wt_git_dir, rel))
+            end
+          end
+          -- Validate common_dir also has an objects directory (matches git's repo validity check)
+          local obj_st = uv.fs_stat(common_dir .. "/objects")
+          if not obj_st or obj_st.type ~= "directory" then
+            return nil, true
+          end
+          return {
+            is_inside_worktree = true,
+            worktree_root = wt_root,
+            worktree_git_dir = wt_git_dir,
+            git_dir = common_dir,
+          }, false
+        end
+        return nil, true
+      end
+    end
+
+    local parent = vim.fs.dirname(cur)
+    if not parent or parent == cur then
+      break
+    end
+    cur = normalize_drive_letter(parent:gsub("\\", "/"))
+    if #cur > 1 and cur:sub(-1) == "/" and not cur:match("^%a:/$") then
+      cur = cur:sub(1, -2)
+    end
+  end
+
+  return nil, false
 end
 
 ---Discover git repository layout via direct libuv filesystem calls, avoiding 4-5 blocking
@@ -178,28 +228,62 @@ function M.discover(dir, git_exe)
 
   if not has_env_override then
     local target = (dir == nil or dir == "" or dir == ".") and uv.cwd() or dir
-    local abs_target = target and Path:new(target):absolute() or nil
-
-    -- First walk upward from the logical path (preserves subst drives / junctions like git rev-parse)
-    if abs_target and uv.fs_stat(abs_target) then
-      local found = walk_up_for_git(abs_target)
-      if found then
-        return found
-      end
-    end
-
-    -- If not found (e.g. symlinked directory pointing into a repo), resolve symlinks and retry
+    local abs_target = target and normalize_drive_letter(Path:new(target):absolute()) or nil
     local real = target and uv.fs_realpath(target) or nil
-    if real and real ~= abs_target then
-      local found = walk_up_for_git(real)
+    local norm_real = real and normalize_drive_letter(real:gsub("\\", "/")) or nil
+    local norm_abs = abs_target and abs_target:gsub("\\", "/") or nil
+
+    local is_symlink_or_junction = false
+    if norm_real and norm_abs then
+      if is_win then
+        is_symlink_or_junction = norm_real:lower() ~= norm_abs:lower()
+      else
+        is_symlink_or_junction = norm_real ~= norm_abs
+      end
+    end
+
+    local broken_gitfile = false
+    if is_symlink_or_junction then
+      -- When traversing a symlink/junction (e.g. link inside Repo A pointing into Repo B),
+      -- check both physical and logical ancestors; if they disagree, defer to `git rev-parse`.
+      local found_real, broken_r = walk_up_for_git(norm_real)
+      local found_abs, broken_a = walk_up_for_git(norm_abs)
+      broken_gitfile = broken_r or broken_a
+      if not broken_gitfile then
+        if found_real and found_abs then
+          -- Compare both common git_dir and worktree_git_dir so links between sibling linked worktrees defer to Git
+          local same_git = is_win
+              and (
+                found_real.git_dir:lower() == found_abs.git_dir:lower()
+                and found_real.worktree_git_dir:lower() == found_abs.worktree_git_dir:lower()
+              )
+            or (found_real.git_dir == found_abs.git_dir and found_real.worktree_git_dir == found_abs.worktree_git_dir)
+          if same_git then
+            return found_abs
+          end
+          -- Physical and logical ancestors point to different repos/worktrees: let Git decide authoritatively.
+          broken_gitfile = true
+        elseif found_real then
+          return found_real
+        elseif found_abs then
+          -- Logical ancestor is a repo, physical target is outside it: let Git decide.
+          broken_gitfile = true
+        end
+      end
+    elseif abs_target and uv.fs_stat(abs_target) then
+      local found, broken = walk_up_for_git(abs_target)
+      broken_gitfile = broken
       if found then
         return found
       end
     end
 
-    if real then
-      local norm_real = real:gsub("\\", "/")
-      if not norm_real:match("/%.git$") and not norm_real:match("/%.git/") then
+    if not broken_gitfile and norm_real then
+      if
+        not norm_real:match("/%.git$")
+        and not norm_real:match("/%.git/")
+        and not looks_like_bare_repo(norm_real)
+      then
         return {
           is_inside_worktree = false,
           worktree_root = "",
@@ -382,8 +466,18 @@ function M.read_local_config(git_dir)
     return nil
   end
 
-  -- Bail out to real `git config --local --includes` if any include directives or line continuations exist
-  if data:find("%[%s*[Ii][Nn][Cc][Ll][Uu][Dd][Ee]") or data:find("\\\r?\n") then
+  -- Bail out to real git config if includes, line continuations, worktreeConfig,
+  -- legacy [branch.name] / [remote.name] dot-subsection headers, or .git/branches exist.
+  local lower = data:lower()
+  if
+    data:find("%[%s*[Ii][Nn][Cc][Ll][Uu][Dd][Ee]")
+    or data:find("\\\r?\n")
+    or lower:find("worktreeconfig", 1, true)
+    or lower:find("%[branch%.")
+    or lower:find("%[remote%.")
+    or has_dir_entries(git_dir .. "/branches")
+    or has_dir_entries(git_dir .. "/remotes")
+  then
     return nil
   end
 
@@ -579,6 +673,10 @@ end
 ---@return string
 function M.config_fingerprint(git_dir)
   return stat_sig(git_dir .. "/config")
+    .. "|"
+    .. stat_sig(git_dir .. "/remotes")
+    .. "|"
+    .. stat_sig(git_dir .. "/branches")
 end
 
 ---Check if repo has any submodules configured in `.gitmodules`.

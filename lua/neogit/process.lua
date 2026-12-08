@@ -414,6 +414,20 @@ function Process:spawn(cb)
             local message =
               string.format("%s:\n\n%s", mask_command(table.concat(self.cmd, " ")), table.concat(output, "\n"))
             notification.warn(message)
+          elseif not self.suppress_console and config.values.auto_show_console and config.values.auto_show_console_on == "error" then
+            -- Populate and show the error console on demand for visible fast_system failures
+            self.buffer = ProcessBuffer:new(self, mask_command)
+            for i = 1, #res.stdout do
+              if res.stdout[i] ~= "" then
+                self.buffer:append(res.stdout[i])
+              end
+            end
+            for i = 1, #res.stderr do
+              if res.stderr[i] ~= "" then
+                self.buffer:append(res.stderr[i])
+              end
+            end
+            self.buffer:show()
           end
         end
       end
