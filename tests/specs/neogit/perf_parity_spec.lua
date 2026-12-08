@@ -3,13 +3,28 @@ local ansi = require("neogit.lib.ansi")
 local git = require("neogit.lib.git")
 local Repo = require("neogit.lib.git.repository")
 
+local temp_dirs_to_cleanup = {}
+local empty_global_cfg = vim.fs.normalize(vim.uv.os_tmpdir()) .. "/neogit-empty-gitconfig"
+if not vim.uv.fs_stat(empty_global_cfg) then
+  vim.fn.writefile({}, empty_global_cfg)
+end
+local ISOLATED_GIT_ENV = {
+  GIT_CONFIG_GLOBAL = empty_global_cfg,
+  GIT_CONFIG_NOSYSTEM = "1",
+}
+
+local function track_temp_dir(dir)
+  temp_dirs_to_cleanup[#temp_dirs_to_cleanup + 1] = dir
+  return dir
+end
+
 local function make_temp_repo(prefix)
   local base = vim.fs.normalize(vim.uv.os_tmpdir())
-  local dir = string.format("%s/%s-%d-%d", base, prefix, vim.uv.hrtime(), math.random(10000, 99999))
+  local dir = track_temp_dir(string.format("%s/%s-%d-%d", base, prefix, vim.uv.hrtime(), math.random(10000, 99999)))
   assert(vim.fn.mkdir(dir, "p") == 1)
 
   local function run_git(...)
-    local res = vim.system({ "git", "-C", dir, ... }, { text = true }):wait()
+    local res = vim.system({ "git", "-C", dir, ... }, { text = true, env = ISOLATED_GIT_ENV }):wait()
     assert(res.code == 0, "git failed: " .. table.concat({ ... }, " ") .. "\n" .. (res.stderr or ""))
     return vim.trim(res.stdout or "")
   end
@@ -26,6 +41,15 @@ local function make_temp_repo(prefix)
 end
 
 describe("performance fast paths parity and correctness", function()
+  local orig_cwd = vim.uv.cwd()
+
+  after_each(function()
+    pcall(Repo.instance, orig_cwd, { skip_refresh = true })
+    for i = #temp_dirs_to_cleanup, 1, -1 do
+      pcall(vim.fn.delete, temp_dirs_to_cleanup[i], "rf")
+      temp_dirs_to_cleanup[i] = nil
+    end
+  end)
   describe("fs_fast.discover", function()
     it("matches git rev-parse for normal repo and subdirectory", function()
       local dir = make_temp_repo("neogit-discover")
@@ -475,6 +499,142 @@ describe("performance fast paths parity and correctness", function()
 
       run_git("worktree", "remove", "--force", wt_dir)
       vim.fn.delete(dir, "rf")
+    end)
+  end)
+
+  describe("mutual review regression coverage (Round 1 fixes)", function()
+    it("fs_fast.discover falls back cleanly for bare repos, rejects broken gitfiles, and handles nested junctions", function()
+      local base = vim.fs.normalize(vim.uv.os_tmpdir())
+
+      -- S2a: Bare repo populates git_dir instead of returning empty
+      local bare = track_temp_dir(string.format("%s/neogit-bare-%d", base, vim.uv.hrtime()))
+      vim.fn.mkdir(bare, "p")
+      local br = vim.system({ "git", "-C", bare, "init", "--bare" }, { text = true, env = ISOLATED_GIT_ENV }):wait()
+      assert.are.equal(0, br.code)
+      local dbare = fs_fast.discover(bare, "git")
+      assert.False(dbare.is_inside_worktree)
+      assert.are_not.equal("", dbare.git_dir)
+
+      -- S2b: Broken gitfile does not report is_inside_worktree = true
+      local broken = track_temp_dir(string.format("%s/neogit-broken-gf-%d", base, vim.uv.hrtime()))
+      vim.fn.mkdir(broken, "p")
+      vim.fn.writefile({ "gitdir: ./does-not-exist" }, broken .. "/.git")
+      local dbroken = fs_fast.discover(broken, "git")
+      assert.False(dbroken.is_inside_worktree)
+
+      -- S1: Directory junction/symlink inside Repo A pointing to Repo B resolves to Repo B (matching git rev-parse)
+      local repoA = make_temp_repo("neogit-sym-a")
+      local repoB = make_temp_repo("neogit-sym-b")
+      local link_path = repoA .. "/link_to_b"
+      local ok_link = vim.uv.fs_symlink(repoB, link_path, { dir = true, junction = true })
+      if ok_link then
+        local d_link = fs_fast.discover(link_path, "git")
+        local git_top = vim.trim(
+          vim.system({ "git", "-C", link_path, "rev-parse", "--show-toplevel" }, { text = true }):wait().stdout or ""
+        )
+        assert.True(d_link.is_inside_worktree)
+        assert.are.equal(vim.fs.normalize(git_top):lower(), vim.fs.normalize(d_link.worktree_root):lower())
+        vim.uv.fs_rmdir(link_path)
+      end
+    end)
+
+    it("CommitView passes --no-show-signature when verify_commit=false even with log.showSignature=true", function()
+      local CommitViewBuffer = require("neogit.buffers.commit_view")
+      local config = require("neogit.config")
+      local dir, run_git = make_temp_repo("neogit-nosig")
+      run_git("config", "log.showSignature", "true")
+      Repo.instance(dir, { skip_refresh = true })
+
+      local orig_verify = config.values.commit_view.verify_commit
+      config.values.commit_view.verify_commit = false
+      local ok, cv = pcall(CommitViewBuffer.new, "HEAD")
+      config.values.commit_view.verify_commit = orig_verify
+
+      assert.True(ok)
+      assert.is_not_nil(cv.commit_info)
+      assert.are.equal(run_git("rev-parse", "HEAD"), cv.commit_info.oid)
+    end)
+
+    it("git.config bypasses unified snapshot under GIT_CONFIG env override", function()
+      local dir, run_git = make_temp_repo("neogit-envcfg")
+      run_git("config", "neogit.onlylocal", "from_repo")
+      local alt_cfg = track_temp_dir(dir .. "-altcfg")
+      vim.fn.mkdir(alt_cfg, "p")
+      local alt_file = alt_cfg .. "/custom.gitconfig"
+      vim.fn.writefile({ "[neogit]", "\tonlylocal = from_env" }, alt_file)
+
+      Repo.instance(dir, { skip_refresh = true })
+      assert.are.equal("from_repo", git.config.get("neogit.onlylocal").value)
+
+      local prev_env = vim.env.GIT_CONFIG
+      vim.env.GIT_CONFIG = alt_file
+      local env_val = git.config.get("neogit.onlylocal").value
+      local loc_val = git.config.get_local("neogit.onlylocal").value
+      vim.env.GIT_CONFIG = prev_env
+
+      assert.are.equal("from_env", env_val)
+      -- Real `git config --local` rejects combining --local with GIT_CONFIG (exit 129 -> empty value)
+      assert.are.equal("", loc_val)
+    end)
+
+    it("Buffer lazy line/diff highlights paint newly visible lines when scrolling", function()
+      local Buffer = require("neogit.lib.buffer")
+      local Ui = require("neogit.lib.ui")
+      local rows = {}
+      for i = 1, 400 do
+        rows[i] = Ui.text("+added line " .. i, { line_hl = "NeogitDiffAdd" })
+      end
+      local buf = Buffer.create {
+        name = "NeogitLazyScrollTest",
+        kind = "replace",
+        render = function()
+          return { Ui.col(rows) }
+        end,
+      }
+      -- Before scrolling to line 400, line 399 (0-based) is not painted yet; after _paint_lazy_highlights(380, 399), it must be painted!
+      local ns = buf.namespaces.default
+      local before_marks = vim.api.nvim_buf_get_extmarks(buf.handle, ns, { 399, 0 }, { 399, -1 }, {})
+      assert.are.equal(0, #before_marks)
+
+      buf:_paint_lazy_highlights(380, 399)
+      local after_marks = vim.api.nvim_buf_get_extmarks(buf.handle, ns, { 399, 0 }, { 399, -1 }, {})
+      assert.True(#after_marks >= 1)
+      buf:close()
+    end)
+
+    it("failed git status preserves last known good repo state, clears _meta_cache, and invokes callbacks", function()
+      local dir = make_temp_repo("neogit-status-fail")
+      vim.fn.writefile({ "line 1", "dirty edit", "line 3" }, dir .. "/file1.txt")
+
+      local repo = Repo.instance(dir, { skip_refresh = true })
+      local done1 = false
+      repo:dispatch_refresh {
+        source = "test1",
+        callback = function()
+          done1 = true
+        end,
+      }
+      assert.True(vim.wait(5000, function() return done1 end, 5))
+      assert.are.equal(1, #repo.state.unstaged.items)
+      assert.is_not_nil(repo._meta_cache)
+
+      -- Corrupt .git/index so `git status` exits non-zero
+      local idx_path = repo.worktree_git_dir .. "/index"
+      local fd = assert(vim.uv.fs_open(idx_path, "w", 438))
+      vim.uv.fs_write(fd, "CORRUPT_INDEX_DATA", 0)
+      vim.uv.fs_close(fd)
+
+      local done2 = false
+      repo:dispatch_refresh {
+        source = "test2",
+        callback = function()
+          done2 = true
+        end,
+      }
+      assert.True(vim.wait(5000, function() return done2 end, 5))
+      -- Last good state must be preserved (not wiped empty) and _meta_cache invalidated
+      assert.are.equal(1, #repo.state.unstaged.items)
+      assert.is_nil(repo._meta_cache)
     end)
   end)
 end)
