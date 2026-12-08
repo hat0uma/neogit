@@ -75,6 +75,10 @@ function Buffer:lock()
 end
 
 function Buffer:clear()
+  self._lazy_highlights = nil
+  self._lazy_fast_highlights = nil
+  self._lazy_line_highlights = nil
+  self._lazy_diff_regions = nil
   api.nvim_buf_set_lines(self.handle, 0, -1, false, {})
 end
 
@@ -131,17 +135,62 @@ function Buffer:insert_line(line)
   api.nvim_buf_set_lines(self.handle, line_nr, line_nr, false, { line })
 end
 
+function Buffer:_ensure_lazy_hl_provider()
+  if not self._lazy_hl_provider_registered then
+    self._lazy_hl_provider_registered = true
+    local ns = self:create_namespace("LazyHighlightTrigger")
+    self._lazy_hl_ns = ns
+    api.nvim_set_decoration_provider(ns, {
+      on_win = function(_, _, bufnr, topline, botline)
+        if
+          bufnr == self.handle
+          and (
+            self._lazy_highlights
+            or self._lazy_fast_highlights
+            or self._lazy_line_highlights
+            or self._lazy_diff_regions
+          )
+        then
+          pcall(self._paint_lazy_highlights, self, topline, botline)
+        end
+        return false
+      end,
+    })
+  end
+end
+
+function Buffer:_visible_line_range()
+  local top = 0
+  local bot = 100
+  if self.win_handle and api.nvim_win_is_valid(self.win_handle) then
+    top = math.max(0, fn.line("w0", self.win_handle) - 1)
+    bot = math.max(top + 60, fn.line("w$", self.win_handle))
+  end
+  return top, bot
+end
+
 function Buffer:_paint_lazy_highlights(topline, botline)
   local by_line = self._lazy_highlights
   local fast_by_line = self._lazy_fast_highlights
-  if not by_line and not fast_by_line then
+  local line_hl_by_line = self._lazy_line_highlights
+  local diff_regions = self._lazy_diff_regions
+  if not by_line and not fast_by_line and not line_hl_by_line and not diff_regions then
     return
   end
+
   local handle = self.handle
+  if not api.nvim_buf_is_valid(handle) then
+    return
+  end
   local default_ns = self.namespaces.default
   local add_hl = api.nvim_buf_add_highlight
+  local set_extmark = api.nvim_buf_set_extmark
+
+  local p_top = math.max(0, topline - 40)
+  local p_bot = botline + 80
+
   if by_line then
-    for lnum = topline, botline do
+    for lnum = p_top, p_bot do
       local list = by_line[lnum]
       if list then
         by_line[lnum] = nil
@@ -155,8 +204,9 @@ function Buffer:_paint_lazy_highlights(topline, botline)
       end
     end
   end
+
   if fast_by_line and default_ns then
-    for lnum = topline, botline do
+    for lnum = p_top, p_bot do
       local spans = fast_by_line[lnum]
       if spans then
         fast_by_line[lnum] = nil
@@ -165,6 +215,57 @@ function Buffer:_paint_lazy_highlights(topline, botline)
           add_hl(handle, default_ns, s[3], lnum, s[1], s[2])
         end
       end
+    end
+  end
+
+  if line_hl_by_line then
+    local line_count = api.nvim_buf_line_count(handle)
+    local max_lnum = math.min(p_bot, line_count - 1)
+    for lnum = p_top, max_lnum do
+      local list = line_hl_by_line[lnum]
+      if list then
+        line_hl_by_line[lnum] = nil
+        for i = 1, #list do
+          local hl = list[i]
+          local opts = hl[3]
+          local ns_id = (opts and opts.namespace) and self:get_namespace_id(opts.namespace) or default_ns
+          if ns_id then
+            set_extmark(handle, ns_id, lnum, 0, {
+              hl_group = hl[2],
+              end_row = lnum + 1,
+              end_col = 0,
+              hl_eol = true,
+              priority = (opts and opts.priority) or 190,
+            })
+          end
+        end
+      end
+    end
+  end
+
+  if diff_regions then
+    local batch = nil
+    local remaining = 0
+    for i = 1, #diff_regions do
+      local r = diff_regions[i]
+      if not r._painted then
+        if r.last_line >= p_top and r.first_line <= p_bot then
+          r._painted = true
+          if not batch then
+            batch = { r }
+          else
+            batch[#batch + 1] = r
+          end
+        else
+          remaining = remaining + 1
+        end
+      end
+    end
+    if batch then
+      diff_highlights.apply(self, batch)
+    end
+    if remaining == 0 then
+      self._lazy_diff_regions = nil
     end
   end
 end
@@ -218,27 +319,9 @@ function Buffer:set_highlights(highlights, fast_hl)
   end
 
   self._lazy_fast_highlights = has_fast and fast_hl or nil
+  self:_ensure_lazy_hl_provider()
 
-  if not self._lazy_hl_provider_registered then
-    self._lazy_hl_provider_registered = true
-    local ns = self:create_namespace("LazyHighlightTrigger")
-    self._lazy_hl_ns = ns
-    api.nvim_set_decoration_provider(ns, {
-      on_win = function(_, _, bufnr, topline, botline)
-        if bufnr == self.handle and (self._lazy_highlights or self._lazy_fast_highlights) then
-          self:_paint_lazy_highlights(topline, botline)
-        end
-        return false
-      end,
-    })
-  end
-
-  local top = 0
-  local bot = 100
-  if self.win_handle and api.nvim_win_is_valid(self.win_handle) then
-    top = math.max(0, fn.line("w0", self.win_handle) - 1)
-    bot = math.max(top + 60, fn.line("w$", self.win_handle))
-  end
+  local top, bot = self:_visible_line_range()
   self:_paint_lazy_highlights(top, bot)
 end
 
@@ -253,27 +336,49 @@ end
 
 function Buffer:set_line_highlights(highlights)
   if vim.b[self.handle] and vim.b[self.handle].neogit_disable_hunk_highlight == true then
+    self._lazy_line_highlights = nil
     return
   end
 
-  local handle = self.handle
-  local default_ns = self.namespaces.default
-  local set_extmark = api.nvim_buf_set_extmark
-  for i = 1, #highlights do
+  local count = #highlights
+  if count <= 256 then
+    self._lazy_line_highlights = nil
+    local handle = self.handle
+    local default_ns = self.namespaces.default
+    local set_extmark = api.nvim_buf_set_extmark
+    for i = 1, count do
+      local hl = highlights[i]
+      local opts = hl[3]
+      local ns_id = (opts and opts.namespace) and self:get_namespace_id(opts.namespace) or default_ns
+      if ns_id then
+        local line = hl[1]
+        set_extmark(handle, ns_id, line, 0, {
+          hl_group = hl[2],
+          end_row = line + 1,
+          end_col = 0,
+          hl_eol = true,
+          priority = (opts and opts.priority) or 190,
+        })
+      end
+    end
+    return
+  end
+
+  local by_line = {}
+  for i = 1, count do
     local hl = highlights[i]
-    local opts = hl[3]
-    local ns_id = (opts and opts.namespace) and self:get_namespace_id(opts.namespace) or default_ns
-    if ns_id then
-      local line = hl[1]
-      set_extmark(handle, ns_id, line, 0, {
-        hl_group = hl[2],
-        end_row = line + 1,
-        end_col = 0,
-        hl_eol = true,
-        priority = (opts and opts.priority) or 190,
-      })
+    local lnum = hl[1]
+    local bucket = by_line[lnum]
+    if not bucket then
+      by_line[lnum] = { hl }
+    else
+      bucket[#bucket + 1] = hl
     end
   end
+  self._lazy_line_highlights = by_line
+  self:_ensure_lazy_hl_provider()
+  local top, bot = self:_visible_line_range()
+  self:_paint_lazy_highlights(top, bot)
 end
 
 function Buffer:set_ansi_highlights(highlights)
@@ -298,10 +403,33 @@ end
 
 function Buffer:set_diff_highlights(regions)
   if vim.b[self.handle] and vim.b[self.handle].neogit_disable_hunk_highlight == true then
+    self._lazy_diff_regions = nil
     return
   end
 
-  diff_highlights.apply(self, regions)
+  local n = #regions
+  if n == 0 then
+    self._lazy_diff_regions = nil
+    return
+  end
+
+  local total_lines = 0
+  if n <= 4 then
+    for i = 1, n do
+      total_lines = total_lines + (regions[i].last_line - regions[i].first_line)
+    end
+  end
+
+  if n <= 4 and total_lines <= 200 then
+    self._lazy_diff_regions = nil
+    diff_highlights.apply(self, regions)
+    return
+  end
+
+  self._lazy_diff_regions = regions
+  self:_ensure_lazy_hl_provider()
+  local top, bot = self:_visible_line_range()
+  self:_paint_lazy_highlights(top, bot)
 end
 
 function Buffer:set_folds(folds)

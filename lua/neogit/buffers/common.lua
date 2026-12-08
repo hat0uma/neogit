@@ -45,52 +45,71 @@ M.DiffHunks = Component.new(function(diff)
   }
 end)
 
-local HunkLine = Component.new(function(line, hunk)
-  local line_hl
+local byte = string.byte
+local BYTE_PLUS = 43
+local BYTE_MINUS = 45
+local BYTE_LT = 60
+local BYTE_EQ = 61
+local BYTE_GT = 62
+local BYTE_PIPE = 124
 
-  -- Dynamically compute prefix length from the hunk header (defaulting to 1)
-  local prefix_length = 1
+local function compute_hunk_prefix_length(hunk)
   if hunk and hunk.line then
-    local at_signs = string.match(hunk.line, "^(@+)")
-    if at_signs then
-      prefix_length = #at_signs - 1
+    local l = hunk.line
+    if byte(l, 1) == 64 and byte(l, 2) == 64 and byte(l, 3) == 64 then
+      local at_signs = string.match(l, "^(@+)")
+      if at_signs then
+        return #at_signs - 1
+      end
+    end
+  end
+  return 1
+end
+
+local function hunk_line_hl(line, prefix_length)
+  local b3 = byte(line, 3)
+  if
+    (b3 == BYTE_LT and line:sub(3, 9) == "<<<<<<<")
+    or (b3 == BYTE_PIPE and line:sub(3, 9) == "|||||||")
+    or (b3 == BYTE_EQ and line:sub(3, 9) == "=======")
+    or (b3 == BYTE_GT and line:sub(3, 9) == ">>>>>>>")
+  then
+    return "NeogitHunkMergeHeader"
+  end
+
+  if prefix_length == 1 then
+    local b1 = byte(line, 1)
+    if b1 == BYTE_PLUS then
+      return "NeogitDiffAdd"
+    elseif b1 == BYTE_MINUS then
+      return "NeogitDiffDelete"
+    else
+      return "NeogitDiffContext"
     end
   end
 
-  -- Isolate the exact status prefix for this specific line
   local prefix = string.sub(line, 1, prefix_length)
-
-  -- Evaluate Highlighting
-  if
-    line:match("^..<<<<<<<")
-    or line:match("^..|||||||")
-    or line:match("^..=======")
-    or line:match("^..>>>>>>>")
-  then
-    line_hl = "NeogitHunkMergeHeader"
-
-  -- If the prefix contains a '+', it's an addition (e.g., "+", " +", "+ ")
-  elseif string.match(prefix, "%+") then
-    line_hl = "NeogitDiffAdd"
-
-  -- If the prefix contains a '-', it's a deletion (e.g., "-", " -", "- ")
-  elseif string.match(prefix, "%-") then
-    line_hl = "NeogitDiffDelete"
-
-  -- If it contains neither (just spaces), it is unchanged context
+  if prefix:find("+", 1, true) then
+    return "NeogitDiffAdd"
+  elseif prefix:find("-", 1, true) then
+    return "NeogitDiffDelete"
   else
-    line_hl = "NeogitDiffContext"
+    return "NeogitDiffContext"
   end
-
-  return text(line, { line_hl = line_hl })
-end)
+end
 
 M.Hunk = Component.new(function(props)
+  local prefix_length = compute_hunk_prefix_length(props.hunk)
+  local content = props.content
+  local line_nodes = {}
+  for i = 1, #content do
+    local line = content[i]
+    line_nodes[i] = text(line, { line_hl = hunk_line_hl(line, prefix_length) })
+  end
+
   return col.tag("Hunk")({
     text.line_hl("NeogitHunkHeader")(props.header),
-    col.tag("HunkContent")(map(props.content, function(line)
-      return HunkLine(line, props.hunk)
-    end)),
+    col.tag("HunkContent")(line_nodes),
   }, {
     ansi_hl = config.values.log_pager ~= nil,
     foldable = true,

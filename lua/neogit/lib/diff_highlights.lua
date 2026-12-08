@@ -5,10 +5,20 @@ local M = {}
 local byte = string.byte
 local sub = string.sub
 local diff = vim.text.diff or vim.diff
+local api = vim.api
 
 local PLUS = byte("+")
 local MINUS = byte("-")
 local SPACE = byte(" ")
+
+-- Precomputed ASCII alphanumeric lookup table matching Lua `%w` (avoids per-byte sub()+match() in tokenize)
+local IS_WORD_BYTE = {}
+for b = 48, 57 do IS_WORD_BYTE[b] = true end -- 0-9
+for b = 65, 90 do IS_WORD_BYTE[b] = true end -- A-Z
+for b = 97, 122 do IS_WORD_BYTE[b] = true end -- a-z
+
+local lang_inspect_cache = {}
+local lang_query_cache = {}
 
 -- same as delta's default: https://github.com/dandavison/delta/blob/12ef3ef0be4aebe0d2d2c810a426dbf314efa495/src/cli.rs#L594
 local MAX_DISTANCE = 0.6
@@ -21,18 +31,20 @@ local diff_opts = { result_type = "indices", algorithm = "histogram" }
 ---@return table tokens  List of {start_byte, end_byte} pairs (0-indexed, end exclusive)
 local function tokenize(s)
   local tokens = {}
+  local tn = 0
   local i = 1
   local len = #s
   while i <= len do
-    local is_word = sub(s, i, i):match("%w") ~= nil
+    local is_word = IS_WORD_BYTE[byte(s, i)] == true
     local j = i + 1
     while j <= len do
-      if (sub(s, j, j):match("%w") ~= nil) ~= is_word then
+      if (IS_WORD_BYTE[byte(s, j)] == true) ~= is_word then
         break
       end
       j = j + 1
     end
-    tokens[#tokens + 1] = { i - 1, j - 1 }
+    tn = tn + 1
+    tokens[tn] = { i - 1, j - 1 }
     i = j
   end
   return tokens
@@ -137,12 +149,17 @@ end
 ---@param buf table Buffer instance
 ---@param regions table List of regions with first_line, last_line, filepath
 function M.apply(buf, regions)
-  local set_extmark = buf.set_extmark
+  local handle = buf.handle
+  local set_extmark = api.nvim_buf_set_extmark
   local ns = buf:create_namespace("NeogitDiffHighlight")
+  local use_ts = config.values.treesitter_diff_highlight
+  local use_word = config.values.word_diff_highlight
+  local ft_lang_cache = use_ts and {} or nil
 
   local function apply_spans(bl, spans, hl)
-    for _, span in ipairs(spans) do
-      set_extmark(buf, ns, bl, span[1] + 1, {
+    for i = 1, #spans do
+      local span = spans[i]
+      set_extmark(handle, ns, bl, span[1] + 1, {
         end_col = span[2] + 1,
         hl_group = hl,
         priority = 220,
@@ -159,7 +176,8 @@ function M.apply(buf, regions)
     local prefixes = {}
     local n = 0
 
-    for i, line in ipairs(lines) do
+    for i = 1, #lines do
+      local line = lines[i]
       local b = byte(line, 1)
       if b == PLUS or b == MINUS or b == SPACE then
         n = n + 1
@@ -171,43 +189,63 @@ function M.apply(buf, regions)
 
     if n ~= 0 then
       -- Treesitter syntax highlights
-      if config.values.treesitter_diff_highlight then
+      if use_ts then
         do
-          local ft = vim.filetype.match { filename = region.filepath:match("-> (.+)$") or region.filepath }
-          local lang = ft and vim.treesitter.language.get_lang(ft)
+          local fp = region.filepath
+          local lang = ft_lang_cache[fp]
+          if lang == nil then
+            local ft = vim.filetype.match { filename = fp:match("-> (.+)$") or fp }
+            lang = (ft and vim.treesitter.language.get_lang(ft)) or false
+            ft_lang_cache[fp] = lang
+          end
           local source = table.concat(stripped, "\n")
-          lang = config.values.treesitter.determine_parser(lang, source)
+          local resolved_lang = config.values.treesitter.determine_parser(lang or nil, source)
 
-          if lang and pcall(vim.treesitter.language.inspect, lang) then
-            local ts_parser = vim.treesitter.get_string_parser(source, lang)
-            ts_parser:parse()
-            ts_parser:for_each_tree(function(tree, ltree)
-              local query = vim.treesitter.query.get(ltree:lang(), "highlights")
-              if not query then
-                return
+          if resolved_lang then
+            local has_parser = lang_inspect_cache[resolved_lang]
+            if not has_parser then
+              has_parser = pcall(vim.treesitter.language.inspect, resolved_lang)
+              if has_parser then
+                lang_inspect_cache[resolved_lang] = true
               end
+            end
+            if has_parser then
+              local ts_parser = vim.treesitter.get_string_parser(source, resolved_lang)
+              ts_parser:parse()
+              ts_parser:for_each_tree(function(tree, ltree)
+                local llang = ltree:lang()
+                local query = lang_query_cache[llang]
+                if query == nil then
+                  query = vim.treesitter.query.get(llang, "highlights") or false
+                  lang_query_cache[llang] = query
+                end
+                if not query then
+                  return
+                end
 
-              local captures = query.captures
-              for id, node in query:iter_captures(tree:root(), source) do
-                local sr, sc, er, ec = node:range()
-                for row = sr, er do
-                  local bl = buf_lines[row + 1]
-                  if bl then
-                    set_extmark(buf, ns, bl, (row == sr and sc or 0) + 1, {
-                      end_col = (row == er and ec or #stripped[row + 1]) + 1,
-                      hl_group = "@" .. captures[id],
-                      priority = 210,
-                    })
+                local captures = query.captures
+                for id, node in query:iter_captures(tree:root(), source) do
+                  local sr, sc, er, ec = node:range()
+                  local hl_group = "@" .. captures[id]
+                  for row = sr, er do
+                    local bl = buf_lines[row + 1]
+                    if bl then
+                      set_extmark(handle, ns, bl, (row == sr and sc or 0) + 1, {
+                        end_col = (row == er and ec or #stripped[row + 1]) + 1,
+                        hl_group = hl_group,
+                        priority = 210,
+                      })
+                    end
                   end
                 end
-              end
-            end)
+              end)
+            end
           end
         end
       end
 
       -- Word-level inline diff highlights
-      if config.values.word_diff_highlight then
+      if use_word then
         do
           local i = 1
           while i <= n do
