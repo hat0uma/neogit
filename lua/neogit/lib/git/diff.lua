@@ -256,8 +256,45 @@ local function build_pager_contents(diff_header, lines, hunks)
   return res
 end
 
+---@param hunks Hunk[]
+---@return DiffStats
+local function compute_stats_from_hunks(hunks)
+  local additions = 0
+  local deletions = 0
+  for i = 1, #hunks do
+    local hunk = hunks[i]
+    local prefix_len = 1
+    if hunk.line and hunk.line:sub(1, 3) == "@@@" then
+      local at_signs = hunk.line:match("^(@+)")
+      if at_signs then
+        prefix_len = #at_signs - 1
+      end
+    end
+    local hlines = hunk.lines
+    for j = 1, #hlines do
+      local l = hlines[j]
+      if prefix_len == 1 then
+        local c = l:sub(1, 1)
+        if c == "+" then
+          additions = additions + 1
+        elseif c == "-" then
+          deletions = deletions + 1
+        end
+      else
+        local p = l:sub(1, prefix_len)
+        if p:find("+", 1, true) then
+          additions = additions + 1
+        elseif p:find("-", 1, true) then
+          deletions = deletions + 1
+        end
+      end
+    end
+  end
+  return { additions = additions, deletions = deletions }
+end
+
 ---@param raw_diff string[]
----@param raw_stats string[]
+---@param raw_stats string[]|nil
 ---@return Diff
 local function parse_diff(raw_diff, raw_stats)
   local header, start_idx = build_diff_header(raw_diff)
@@ -266,7 +303,7 @@ local function parse_diff(raw_diff, raw_stats)
   local pager_contents = build_pager_contents(header, lines, hunks)
   local kind, info = build_kind(header)
   local file = build_file(header, kind)
-  local stats = parse_diff_stats(raw_stats or {})
+  local stats = raw_stats ~= nil and parse_diff_stats(raw_stats) or compute_stats_from_hunks(hunks)
 
   util.map(hunks, function(hunk)
     hunk.file = file
@@ -284,13 +321,100 @@ local function parse_diff(raw_diff, raw_stats)
   }
 end
 
-local function build_metatable(f, raw_output_fn)
+---Batch-fetch diffs for all unloaded tracked files in a section in one git diff call.
+---@param section "unstaged"|"staged"
+local function prefetch_section_diffs(section)
+  local section_state = git.repo.state and git.repo.state[section]
+  local items = section_state and section_state.items
+  if not items or #items < 2 or #items > 32 then
+    return
+  end
+
+  local by_name = {}
+  local pending_count = 0
+  local max_batch_file_bytes = 256 * 1024
+  for i = 1, #items do
+    local it = items[i]
+    if
+      rawget(it, "diff") == nil
+      and it.mode ~= "R"
+      and not (it.mode and it.mode:match("^[UAD][UAD]"))
+      and not it.submodule
+    then
+      local st = it.absolute_path and vim.uv.fs_stat(it.absolute_path) or nil
+      if st and st.size and st.size > max_batch_file_bytes then
+        -- Avoid parsing huge lockfiles / generated blobs when expanding a small file
+        return
+      end
+      by_name[it.name] = it
+      pending_count = pending_count + 1
+    end
+  end
+
+  if pending_count < 2 then
+    return
+  end
+
+  local res
+  if section == "staged" then
+    res = git.cli.diff.no_ext_diff.cached.call { hidden = true }
+  else
+    res = git.cli.diff.no_ext_diff.call { hidden = true }
+  end
+
+  local stdout = res.stdout
+  if not stdout or #stdout == 0 then
+    return
+  end
+
+  local blocks = {}
+  local cur_block = nil
+  for i = 1, #stdout do
+    local line = stdout[i]
+    if line:sub(1, 11) == "diff --git " then
+      if cur_block then
+        blocks[#blocks + 1] = cur_block
+      end
+      cur_block = { line }
+    elseif cur_block then
+      cur_block[#cur_block + 1] = line
+    end
+  end
+  if cur_block then
+    blocks[#blocks + 1] = cur_block
+  end
+
+  for i = 1, #blocks do
+    local blk = blocks[i]
+    local parsed = parse_diff(blk, nil)
+    local target = parsed.file ~= "" and by_name[parsed.file] or nil
+    if not target and blk[1] then
+      local b_path = blk[1]:match("^diff %-%-git a/.+ b/(.+)$")
+      if b_path then
+        target = by_name[b_path]
+      end
+    end
+    if target and rawget(target, "diff") == nil then
+      target.diff = parsed
+    end
+  end
+end
+
+local function build_metatable(f, raw_output_fn, section)
   setmetatable(f, {
     __index = function(self, method)
       if method == "diff" then
         self.diff = a.util.block_on(function()
+          if section == "unstaged" or section == "staged" then
+            prefetch_section_diffs(section)
+            local prefetched = rawget(self, "diff")
+            if prefetched then
+              return prefetched
+            end
+          end
           logger.debug("[DIFF] Loading diff for: " .. f.name)
-          return parse_diff(unpack(raw_output_fn()))
+          local raw_diff, raw_stats = unpack(raw_output_fn())
+          return parse_diff(raw_diff, raw_stats)
         end)
 
         return self.diff
@@ -307,9 +431,8 @@ local function raw_untracked(name)
     local diff = git.cli.diff.no_ext_diff.no_index
       .files("/dev/null", name)
       .call({ hidden = true, ignore_error = true }).stdout
-    local stats = {}
 
-    return { diff, stats }
+    return { diff, {} }
   end
 end
 
@@ -318,9 +441,8 @@ end
 local function raw_unstaged(name)
   return function()
     local diff = git.cli.diff.no_ext_diff.files(name).call({ hidden = true }).stdout
-    local stats = git.cli.diff.no_ext_diff.shortstat.files(name).call({ hidden = true }).stdout
 
-    return { diff, stats }
+    return { diff, nil }
   end
 end
 
@@ -329,9 +451,8 @@ end
 local function raw_staged_unmerged(name)
   return function()
     local diff = git.cli.diff.no_ext_diff.files(name).call({ hidden = true }).stdout
-    local stats = git.cli.diff.no_ext_diff.shortstat.files(name).call({ hidden = true }).stdout
 
-    return { diff, stats }
+    return { diff, nil }
   end
 end
 
@@ -340,9 +461,8 @@ end
 local function raw_staged(name)
   return function()
     local diff = git.cli.diff.no_ext_diff.cached.files(name).call({ hidden = true }).stdout
-    local stats = git.cli.diff.no_ext_diff.cached.shortstat.files(name).call({ hidden = true }).stdout
 
-    return { diff, stats }
+    return { diff, nil }
   end
 end
 
@@ -351,10 +471,8 @@ end
 local function raw_staged_renamed(name, original)
   return function()
     local diff = git.cli.diff.no_ext_diff.cached.files(name, original).call({ hidden = true }).stdout
-    local stats =
-      git.cli.diff.no_ext_diff.cached.shortstat.files(name, original).call({ hidden = true }).stdout
 
-    return { diff, stats }
+    return { diff, nil }
   end
 end
 
@@ -362,15 +480,15 @@ end
 ---@param file StatusItem
 local function build(section, file)
   if section == "untracked" then
-    build_metatable(file, raw_untracked(file.name))
+    build_metatable(file, raw_untracked(file.name), section)
   elseif section == "unstaged" then
-    build_metatable(file, raw_unstaged(file.name))
+    build_metatable(file, raw_unstaged(file.name), section)
   elseif section == "staged" and file.mode == "R" then
-    build_metatable(file, raw_staged_renamed(file.name, file.original_name))
+    build_metatable(file, raw_staged_renamed(file.name, file.original_name), section)
   elseif section == "staged" and file.mode:match("^[UAD][UAD]") then
-    build_metatable(file, raw_staged_unmerged(file.name))
+    build_metatable(file, raw_staged_unmerged(file.name), section)
   elseif section == "staged" then
-    build_metatable(file, raw_staged(file.name))
+    build_metatable(file, raw_staged(file.name), section)
   else
     error("Unknown section: " .. vim.inspect(section))
   end
